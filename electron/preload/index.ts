@@ -1,0 +1,40 @@
+// Restricted preload: exposes a typed, allowlisted API. No Node, no generic invoke, no backend token.
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { IPC, type MainPush, type VinxaBridge } from "../shared/contract";
+
+const call = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args);
+
+const bridge: VinxaBridge = {
+  getAppStatus: () => call(IPC.getAppStatus),
+  getReadiness: () => call(IPC.getReadiness),
+  listDevices: () => call(IPC.listDevices),
+  getSettings: () => call(IPC.getSettings),
+  updateSettings: (patch) => call(IPC.updateSettings, patch),
+  getSnapshot: () => call(IPC.getSnapshot),
+  confirmConsentAndStart: (req) => call(IPC.confirmConsentAndStart, req),
+  pause: () => call(IPC.pause),
+  resume: () => call(IPC.resume),
+  stop: () => call(IPC.stop),
+  acknowledgeError: () => call(IPC.acknowledgeError),
+  listSessions: (q, offset) => call(IPC.listSessions, q, offset),
+  getSession: (id) => call(IPC.getSession, id),
+  listSegments: (id) => call(IPC.listSegments, id),
+  renameSession: (id, title) => call(IPC.renameSession, id, title),
+  retryNotes: (id) => call(IPC.retryNotes, id),
+  exportMarkdown: (id) => call(IPC.exportMarkdown, id),
+  deleteSession: (id) => call(IPC.deleteSession, id),
+  showCaptions: () => call(IPC.showCaptions),
+  hideCaptions: () => call(IPC.hideCaptions),
+  showDashboard: () => call(IPC.showDashboard),
+  getOverlayPrefs: () => call(IPC.getOverlayPrefs),
+  setOverlayPrefs: (prefs) => call(IPC.setOverlayPrefs, prefs),
+  resetOverlayPosition: () => call(IPC.resetOverlayPosition),
+  openDataFolder: () => call(IPC.openDataFolder),
+  onPush: (listener) => {
+    const handler = (_e: IpcRendererEvent, msg: MainPush) => listener(msg);
+    ipcRenderer.on(IPC.push, handler);
+    return () => ipcRenderer.removeListener(IPC.push, handler);
+  },
+};
+
+contextBridge.exposeInMainWorld("vinxa", bridge);

@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+/* Vinxa design tokens: warm neutral surfaces, one accent, semantic status colors. */
+@theme {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Nirmala UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, monospace;
+
+  --color-canvas: #f6f6f4;
+  --color-surface: #ffffff;
+  --color-sunken: #efefec;
+  --color-line: #e4e4df;
+  --color-line-strong: #d4d4ce;
+  --color-ink: #1c1c1f;
+  --color-ink-2: #45454a;
+  --color-muted: #6e6e69;
+  --color-faint: #9a9a94;
+
+  --color-accent: #2f54eb;
+  --color-accent-strong: #2443c4;
+  --color-accent-soft: #edf0fd;
+  --color-accent-line: #c9d3fa;
+
+  --color-rec: #d92d20;
+  --color-rec-soft: #fdecea;
+  --color-warn: #b54708;
+  --color-warn-soft: #fef4e6;
+  --color-ok: #067647;
+  --color-ok-soft: #e7f6ee;
+
+  --color-night: #16161a;
+  --color-night-2: #222228;
+  --color-night-line: #34343c;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --shadow-card: 0 1px 2px rgb(16 16 20 / 0.04), 0 1px 1px rgb(16 16 20 / 0.03);
+  --shadow-pop: 0 8px 24px rgb(16 16 20 / 0.12), 0 2px 6px rgb(16 16 20 / 0.06);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    color: var(--color-ink);
+    background: var(--color-canvas);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+  ::selection {
+    background: var(--color-accent-line);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .selectable,
+  input,
+  textarea {
+    user-select: text;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-line-strong);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+    border-radius: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@layer utilities {
+  .drag {
+    -webkit-app-region: drag;
+  }
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes vinxa-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.rec-dot {
+  animation: vinxa-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rec-dot { animation: none; }
+}
+
+@keyframes vinxa-spin {
+  to { transform: rotate(360deg); }
+}
+.spin {
+  animation: vinxa-spin 0.9s linear infinite;
+}

@@ -331,6 +331,23 @@ def test_restart_recovers_interrupted_session(harness, tmp_path):
     assert s["status"] == "failed" and s["notes_status"] == "unavailable"
 
 
+def test_restart_recovers_partial_session_with_duration(harness, tmp_path):
+    import uuid as _uuid
+    from app.models import Segment
+    from app.storage.repository import Repository
+    r = Repository(tmp_path / "crash2.db")
+    sid = r.create_session(title="Killed", mode="online", language="en", consent_version="1", consent_at="x",
+                           mic_device_id=MIC, mic_name="m", system_device_id=SYS, system_name="s",
+                           stt_provider="Gnani AI", notes_provider=None)
+    r.insert_segment(Segment(id=str(_uuid.uuid4()), session_id=sid, source="mic", speaker="You", stream_epoch=1,
+                             start_ms=1000, end_ms=7400, text="hello"), "k")
+    r.close()
+    client, *_ = harness(db_name="crash2.db")
+    s = client.get(f"/api/v1/sessions/{sid}").json()["session"]
+    assert s["status"] == "partial" and s["notes_status"] == "failed" and s["active_duration_ms"] == 7400
+    assert client.post(f"/api/v1/sessions/{sid}/notes/retry", json={}).status_code == 202
+
+
 def test_settings_roundtrip_and_validation(harness):
     client, *_ = harness()
     assert client.get("/api/v1/settings").json()["language"] == "en"

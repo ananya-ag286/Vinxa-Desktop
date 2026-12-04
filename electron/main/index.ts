@@ -1,0 +1,537 @@
+// Electron main: single instance, secure windows, backend child, IPC, tray, global shortcuts, quit flow.
+import {
+  app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, protocol, session, shell, Tray,
+  type IpcMainInvokeEvent,
+} from "electron";
+import { writeFile } from "node:fs/promises";
+import { join, normalize, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  IPC, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
+  type ShortcutStatus, type Snapshot,
+} from "../shared/contract";
+import { Backend, BackendError } from "./backend";
+import { Prefs } from "./prefs";
+import * as v from "./validate";
+import { APP_ORIGIN, createBadgeWindow, createMainWindow, createOverlayWindow, resetOverlay, type WindowContext } from "./windows";
+
+const DEV = !app.isPackaged && process.env.VINXA_DEV === "1";
+const RENDERER_URL = DEV ? (process.env.VINXA_RENDERER_URL ?? "http://127.0.0.1:5173/") : `${APP_ORIGIN}/`;
+const APP_ROOT = app.getAppPath(); // repository root in source runs
+const RENDERER_DIR = join(APP_ROOT, "dist", "renderer");
+
+protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+
+// Developer smoke runs get their own profile (single-instance lock, preferences and data are per profile),
+// so they can run next to a normal Vinxa window without touching the user's library.
+const SMOKE_DIR = !app.isPackaged ? process.env.VINXA_SMOKE_DIR : undefined;
+if (SMOKE_DIR) app.setPath("userData", join(SMOKE_DIR, "profile"));
+
+// A second instance must exit before it can start a second backend on the same database.
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+  process.exit(0);
+}
+app.setAppUserModelId("dev.vinxa.desktop");
+
+let mainWin: BrowserWindow | null = null;
+let overlayWin: BrowserWindow | null = null;
+let badgeWin: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let backend: Backend;
+let prefs: Prefs;
+let quitting = false;
+let captionsWanted = false; // user preference while recording: overlay visible or hidden
+let snapshot: Snapshot | null = null;
+const shortcutStatus: ShortcutStatus[] = [];
+
+const ACTIVE: RecordingState[] = ["starting", "recording", "pausing", "paused", "stopping"];
+const isActive = () => !!snapshot && ACTIVE.includes(snapshot.state);
+const activeSessionId = () => snapshot?.active_session?.id ?? null;
+
+// ------------------------------------------------------------------ push to renderers
+
+function allWindows() {
+  return [mainWin, overlayWin, badgeWin].filter((w): w is BrowserWindow => !!w && !w.isDestroyed());
+}
+
+function push(msg: MainPush, targets = allWindows()) {
+  for (const w of targets) w.webContents.send(IPC.push, msg);
+}
+
+function appStatus(): AppStatus {
+  return {
+    backend: backend.status,
+    backend_error: backend.error,
+    events_connected: backend.eventsConnected,
+    shortcuts: shortcutStatus,
+    data_dir: join(app.getPath("userData"), "data"),
+    version: app.getVersion(),
+  };
+}
+
+// ------------------------------------------------------------------ recording state tracking
+
+function applyEvent(ev: EventEnvelope) {
+  const p = ev.payload as Record<string, unknown>;
+  if (ev.type === "snapshot") {
+    snapshot = ev.payload as unknown as Snapshot;
+  } else if (ev.type === "recording.state" && snapshot) {
+    snapshot = {
+      ...snapshot,
+      state: p.state as RecordingState,
+      capture_active: Boolean(p.capture_active),
+      elapsed_ms: Number(p.elapsed_ms),
+      active_duration_ms: Number(p.active_duration_ms),
+      active_session: (p.active_session as Session | null) ?? null,
+      error: (p.error as Snapshot["error"]) ?? null,
+      interims: p.state === "recording" ? snapshot.interims : [],
+    };
+  } else if (ev.type === "recording.clock" && snapshot) {
+    snapshot = { ...snapshot, elapsed_ms: Number(p.elapsed_ms), active_duration_ms: Number(p.active_duration_ms) };
+  }
+  if (ev.type === "snapshot" || ev.type === "recording.state") onStateChanged();
+}
+
+function onStateChanged() {
+  const state = snapshot?.state ?? "idle";
+  if (!isActive() && state !== "error") captionsWanted = false;
+  syncIndicators();
+  updateTray();
+}
+
+/** Recording indicator rule: while capture is (or may be) active, either the overlay or the badge is visible. */
+function syncIndicators() {
+  const active = isActive();
+  if (active && captionsWanted) {
+    overlayWin?.showInactive();
+    badgeWin?.hide();
+  } else if (active) {
+    overlayWin?.hide();
+    badgeWin?.showInactive();
+  } else {
+    badgeWin?.hide();
+  }
+}
+
+// ------------------------------------------------------------------ controller (shared by IPC, tray, hotkeys)
+
+async function requestStartFromAnywhere() {
+  if (isActive()) return;
+  showMain();
+  // Consent dialog lives in the dashboard; capture never starts from a hotkey/tray without it.
+  push({ kind: "open-consent" }, mainWin ? [mainWin] : []);
+}
+
+async function pauseOrResume() {
+  const id = activeSessionId();
+  if (!id) return;
+  try {
+    if (snapshot?.state === "recording") await backend.request("POST", "/recording/pause", { session_id: id });
+    else if (snapshot?.state === "paused") await backend.request("POST", "/recording/resume", { session_id: id });
+  } catch (e) {
+    notifyError(e);
+  }
+}
+
+async function stopRecording() {
+  const id = activeSessionId();
+  if (!id || !snapshot || !["recording", "paused"].includes(snapshot.state)) return null;
+  const res = await backend.request<{ session_id: string; state: RecordingState }>("POST", "/recording/stop", { session_id: id });
+  return res;
+}
+
+function toggleCaptions() {
+  if (!overlayWin) return;
+  if (overlayWin.isVisible()) {
+    overlayWin.hide();
+    captionsWanted = false;
+  } else {
+    overlayWin.showInactive();
+    captionsWanted = true;
+  }
+  syncIndicators();
+}
+
+function notifyError(e: unknown) {
+  const detail = e instanceof BackendError ? e.detail : { code: "INTERNAL_ERROR", message: "Something went wrong.", retryable: true, request_id: null };
+  push({ kind: "event", event: { v: 1, backend_instance_id: "", seq: 0, type: "app.error", session_id: null, at: new Date().toISOString(), payload: { error: detail } } });
+}
+
+function showMain(to?: "record" | "library" | "settings") {
+  if (!mainWin || mainWin.isDestroyed()) mainWin = createMainWindow(ctx());
+  if (mainWin.isMinimized()) mainWin.restore();
+  mainWin.show();
+  mainWin.focus();
+  if (to) push({ kind: "navigate", to }, [mainWin]);
+}
+
+// ------------------------------------------------------------------ tray
+
+function trayImage(state: string) {
+  const file = state === "recording" || state === "starting" ? "tray-recording.png" : state === "paused" ? "tray-paused.png" : "tray-idle.png";
+  return nativeImage.createFromPath(join(APP_ROOT, "resources", file));
+}
+
+function updateTray() {
+  if (!tray) return;
+  const state = snapshot?.state ?? "idle";
+  const label: Record<string, string> = {
+    idle: "Ready", starting: "Starting recording…", recording: "Recording", pausing: "Pausing…",
+    paused: "Paused — not recording", stopping: "Saving…", error: "Recording stopped (error)",
+  };
+  tray.setImage(trayImage(state));
+  tray.setToolTip(`Vinxa Desktop — ${label[state] ?? "Ready"}`);
+  const shortcut = (action: ShortcutStatus["action"]) => shortcutStatus.find((s) => s.action === action && s.registered)?.accelerator;
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: `Vinxa — ${label[state] ?? "Ready"}`, enabled: false },
+    { type: "separator" },
+    { label: "Start recording…", enabled: state === "idle", accelerator: shortcut("start"), click: () => void requestStartFromAnywhere() },
+    {
+      label: state === "paused" ? "Resume" : "Pause", enabled: state === "recording" || state === "paused",
+      accelerator: shortcut("pauseResume"), click: () => void pauseOrResume(),
+    },
+    { label: "Stop and save", enabled: state === "recording" || state === "paused", accelerator: shortcut("stop"), click: () => void stopRecording().catch(notifyError) },
+    { type: "separator" },
+    { label: overlayWin?.isVisible() ? "Hide captions" : "Show captions", accelerator: shortcut("toggleCaptions"), click: toggleCaptions },
+    { label: "Open Vinxa", click: () => showMain() },
+    { label: "Library", click: () => showMain("library") },
+    { label: "Settings", click: () => showMain("settings") },
+    { type: "separator" },
+    { label: "Quit Vinxa", click: () => void requestQuit() },
+  ]));
+}
+
+// ------------------------------------------------------------------ global shortcuts
+
+// Each action tries its accelerators in order; the first one Windows grants is used (others may be held by other apps).
+const SHORTCUTS: { action: ShortcutStatus["action"]; accelerators: string[]; label: string; run: () => void }[] = [
+  { action: "start", accelerators: ["Control+Alt+R", "Control+Shift+Alt+R"], label: "Start recording", run: () => void requestStartFromAnywhere() },
+  { action: "pauseResume", accelerators: ["Control+Alt+P", "Control+Shift+Alt+P"], label: "Pause / resume", run: () => void pauseOrResume() },
+  { action: "stop", accelerators: ["Control+Alt+S", "Control+Alt+X", "Control+Shift+Alt+S"], label: "Stop and save", run: () => void stopRecording().catch(notifyError) },
+  { action: "toggleCaptions", accelerators: ["Control+Alt+C", "Control+Shift+Alt+C"], label: "Show / hide captions", run: toggleCaptions },
+];
+
+function registerShortcuts() {
+  shortcutStatus.length = 0;
+  for (const s of SHORTCUTS) {
+    let granted: string | null = null;
+    for (const acc of s.accelerators) {
+      try {
+        if (globalShortcut.register(acc, s.run)) {
+          granted = acc;
+          break;
+        }
+      } catch {
+        /* invalid or reserved accelerator: try the next one */
+      }
+    }
+    shortcutStatus.push({ action: s.action, accelerator: granted ?? s.accelerators[0]!, label: s.label, registered: !!granted });
+  }
+}
+
+// ------------------------------------------------------------------ quit flow
+
+async function requestQuit() {
+  if (isActive()) {
+    showMain();
+    const { response } = await dialog.showMessageBox(mainWin!, {
+      type: "warning",
+      buttons: ["Stop, save and quit", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Recording in progress",
+      message: "A recording is in progress.",
+      detail: "Vinxa will stop capturing, save the transcript, and then quit.",
+      noLink: true,
+    });
+    if (response !== 0) return;
+    try {
+      await stopRecording();
+    } catch {
+      /* backend shutdown below still stops capture and saves */
+    }
+  }
+  quitting = true;
+  app.quit();
+}
+
+// ------------------------------------------------------------------ IPC
+
+// URL.origin is "null" for custom schemes such as app://, so compare scheme + host explicitly.
+function originOf(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+const allowedOrigins = () => [DEV ? originOf(RENDERER_URL)! : APP_ORIGIN];
+
+function trustedSender(e: IpcMainInvokeEvent): boolean {
+  const frameUrl = e.senderFrame?.url;
+  const origin = frameUrl ? originOf(frameUrl) : null;
+  return !!origin && allowedOrigins().includes(origin) && allWindows().some((w) => w.webContents.id === e.sender.id);
+}
+
+function handle<T>(channel: string, fn: (...args: unknown[]) => Promise<T> | T) {
+  ipcMain.handle(channel, async (e, ...args): Promise<IpcResult<T>> => {
+    if (!trustedSender(e)) return { ok: false, error: { code: "FORBIDDEN", message: "Not allowed.", retryable: false, request_id: null } };
+    try {
+      return { ok: true, data: await fn(...args) };
+    } catch (err) {
+      if (err instanceof BackendError) return { ok: false, error: err.detail };
+      if (err instanceof v.InvalidInput) return { ok: false, error: { code: "INVALID_REQUEST", message: err.message, retryable: false, request_id: null } };
+      console.error("ipc handler failed", channel, err instanceof Error ? err.name : "unknown");
+      return { ok: false, error: { code: "INTERNAL_ERROR", message: "Something went wrong.", retryable: true, request_id: null } };
+    }
+  });
+}
+
+function registerIpc() {
+  handle(IPC.getAppStatus, () => appStatus());
+  handle(IPC.getReadiness, () => backend.request("GET", "/readiness"));
+  handle(IPC.listDevices, () => backend.request("GET", "/devices"));
+  handle(IPC.getSettings, () => backend.request("GET", "/settings"));
+  handle(IPC.updateSettings, (patch) => backend.request("PATCH", "/settings", v.settingsPatch(patch)));
+  handle(IPC.getSnapshot, async () => {
+    snapshot = await backend.request<Snapshot>("GET", "/recording");
+    return snapshot;
+  });
+  handle(IPC.confirmConsentAndStart, async (raw) => {
+    const req = v.startRequest(raw);
+    // The renderer calls this only from the consent dialog after explicit confirmation. A fresh,
+    // single-use receipt bound to the selected devices is created immediately before start.
+    const receipt = await backend.request<{ receipt_id: string }>("POST", "/consent", {
+      accepted: true, notice_version: "1", mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
+    });
+    captionsWanted = true;
+    return backend.request("POST", "/recording/start", {
+      receipt_id: receipt.receipt_id, mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
+      language: req.language, ...(req.title ? { title: req.title } : {}),
+    });
+  });
+  handle(IPC.pause, async () => {
+    const id = activeSessionId();
+    if (!id) throw new v.InvalidInput("No active recording.");
+    return backend.request("POST", "/recording/pause", { session_id: id });
+  });
+  handle(IPC.resume, async () => {
+    const id = activeSessionId();
+    if (!id) throw new v.InvalidInput("No active recording.");
+    return backend.request("POST", "/recording/resume", { session_id: id });
+  });
+  handle(IPC.stop, async () => {
+    const res = await stopRecording();
+    if (!res) throw new v.InvalidInput("No active recording.");
+    return res;
+  });
+  handle(IPC.acknowledgeError, () => backend.request("POST", "/recording/acknowledge-error", {}));
+  handle(IPC.listSessions, (q, off) => {
+    const query = v.text(q ?? "", 200, { allowEmpty: true });
+    const params = new URLSearchParams({ limit: "50", offset: String(v.offset(off ?? 0)) });
+    if (query) params.set("q", query);
+    return backend.request("GET", `/sessions?${params}`);
+  });
+  handle(IPC.getSession, (id) => backend.request("GET", `/sessions/${v.sessionId(id)}`));
+  handle(IPC.listSegments, (id) => backend.request("GET", `/sessions/${v.sessionId(id)}/segments?limit=2000`));
+  handle(IPC.renameSession, (id, title) => backend.request("PATCH", `/sessions/${v.sessionId(id)}`, { title: v.text(title, 120) }));
+  handle(IPC.retryNotes, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/notes/retry`, {}));
+  handle(IPC.exportMarkdown, async (id) => {
+    const sid = v.sessionId(id);
+    const { text, filename } = await backend.requestText(`/sessions/${sid}/export?format=markdown`);
+    const parent = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
+    const options = {
+      title: "Export meeting notes",
+      defaultPath: join(app.getPath("documents"), (filename ?? "Meeting notes.md").replace(/[\\/:*?"<>|]/g, "")),
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    };
+    const res = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { saved: false, path: null };
+    const target = res.filePath.toLowerCase().endsWith(".md") ? res.filePath : `${res.filePath}.md`;
+    await writeFile(target, text, "utf8");
+    return { saved: true, path: target };
+  });
+  handle(IPC.deleteSession, async (id) => {
+    await backend.request("DELETE", `/sessions/${v.sessionId(id)}`);
+    return { deleted: true };
+  });
+  handle(IPC.showCaptions, () => {
+    overlayWin?.showInactive();
+    captionsWanted = true;
+    syncIndicators();
+    return null;
+  });
+  handle(IPC.hideCaptions, () => {
+    overlayWin?.hide();
+    captionsWanted = false;
+    syncIndicators();
+    return null;
+  });
+  handle(IPC.showDashboard, () => {
+    showMain();
+    return null;
+  });
+  handle(IPC.getOverlayPrefs, () => prefs.overlay);
+  handle(IPC.setOverlayPrefs, (patch) => {
+    const next = prefs.setOverlay(v.overlayPrefs(patch));
+    push({ kind: "overlay-prefs", prefs: next });
+    return next;
+  });
+  handle(IPC.resetOverlayPosition, () => {
+    resetOverlay(overlayWin, prefs);
+    return null;
+  });
+  handle(IPC.openDataFolder, async () => {
+    await shell.openPath(join(app.getPath("userData"), "data"));
+    return null;
+  });
+}
+
+// ------------------------------------------------------------------ security hardening
+
+function hardenSessions() {
+  const devConnect = DEV ? ` ${RENDERER_URL.replace(/^http/, "ws").replace(/\/$/, "")}` : "";
+  const csp = [
+    "default-src 'self'",
+    `script-src 'self'${DEV ? " 'unsafe-inline'" : ""}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    `connect-src 'self'${devConnect}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
+    cb({ responseHeaders: { ...details.responseHeaders, "Content-Security-Policy": [csp] } });
+  });
+  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+}
+
+app.on("web-contents-created", (_e, contents) => {
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (e, target) => {
+    const origin = originOf(target);
+    if (!origin || !allowedOrigins().includes(origin)) e.preventDefault();
+  });
+  contents.on("will-attach-webview", (e) => e.preventDefault());
+});
+
+function serveRenderer() {
+  protocol.handle("app", (req) => {
+    const { host, pathname } = new URL(req.url);
+    if (host !== "vinxa") return new Response("Not found", { status: 404 });
+    const rel = normalize(decodeURIComponent(pathname)).replace(/^[\\/]+/, "") || "index.html";
+    const file = resolve(RENDERER_DIR, rel);
+    if (!file.startsWith(RENDERER_DIR + sep)) return new Response("Forbidden", { status: 403 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+}
+
+// ------------------------------------------------------------------ lifecycle
+
+function ctx(): WindowContext {
+  return { rendererUrl: RENDERER_URL, preload: join(APP_ROOT, "dist-electron", "preload.cjs"), icon: join(APP_ROOT, "resources", "icon.png") };
+}
+
+app.on("second-instance", () => showMain());
+
+app.whenReady().then(async () => {
+  hardenSessions();
+  if (!DEV) serveRenderer();
+  Menu.setApplicationMenu(null);
+  prefs = Prefs.in(app.getPath("userData"));
+  backend = new Backend({ repoRoot: APP_ROOT, dataDir: join(app.getPath("userData"), "data"), dev: !app.isPackaged });
+  backend.on("event", (ev: EventEnvelope) => {
+    applyEvent(ev);
+    push({ kind: "event", event: ev });
+  });
+  backend.on("status", () => {
+    if (backend.status !== "ready" && snapshot) {
+      snapshot = { ...snapshot, state: "error", capture_active: false };
+      onStateChanged();
+    }
+    push({ kind: "app-status", status: appStatus() });
+  });
+  registerIpc();
+  registerShortcuts();
+
+  mainWin = createMainWindow(ctx());
+  overlayWin = createOverlayWindow(ctx(), prefs);
+  badgeWin = createBadgeWindow(ctx());
+  overlayWin.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      overlayWin?.hide();
+      captionsWanted = false;
+      syncIndicators();
+    }
+  });
+  badgeWin.on("close", (e) => {
+    if (!quitting) e.preventDefault();
+  });
+  mainWin.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault(); // closing the dashboard keeps Vinxa running in the tray
+      mainWin?.hide();
+    }
+  });
+
+  tray = new Tray(trayImage("idle"));
+  tray.on("click", () => showMain());
+  updateTray();
+
+  try {
+    await backend.start();
+    snapshot = await backend.request<Snapshot>("GET", "/recording");
+    onStateChanged();
+  } catch {
+    /* status already pushed; UI shows the error */
+  }
+  push({ kind: "app-status", status: appStatus() });
+
+  if (SMOKE_DIR && backend.status === "ready") {
+    const { runSmoke } = await import("./smoke");
+    const ok = await runSmoke({
+      dir: SMOKE_DIR,
+      backend,
+      windows: () => ({ main: mainWin, overlay: overlayWin, badge: badgeWin }),
+      push,
+      showCaptions: (show) => {
+        if (show) overlayWin?.showInactive(); else overlayWin?.hide();
+        captionsWanted = show;
+        syncIndicators();
+      },
+      log: (line) => process.stdout.write(`[smoke] ${line}\n`),
+    });
+    quitting = true;
+    process.exitCode = ok ? 0 : 1;
+    app.quit();
+  }
+});
+
+app.on("before-quit", (e) => {
+  if (!quitting) {
+    e.preventDefault();
+    void requestQuit();
+  }
+});
+
+app.on("will-quit", (e) => {
+  globalShortcut.unregisterAll();
+  if (backend && backend.status !== "stopped") {
+    e.preventDefault();
+    void backend.stop().finally(() => {
+      backend.status = "stopped";
+      app.exit(0);
+    });
+  }
+});
+
+app.on("window-all-closed", () => {
+  /* keep running in the tray */
+});

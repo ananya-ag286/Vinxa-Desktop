@@ -1,0 +1,255 @@
+// Wire types shared by Electron main, preload and the renderer.
+// Mirrors backend/app/models.py and docs/API_CONTRACT.md. Keep them in sync.
+
+export type Mode = "online" | "offline";
+export type Source = "mic" | "system";
+export type Language = "en" | "hi" | "hinglish";
+export type RecordingState = "idle" | "starting" | "recording" | "pausing" | "paused" | "stopping" | "error";
+export type SessionStatus = "recording" | "paused" | "processing" | "completed" | "partial" | "failed";
+export type NotesStatus = "pending" | "generating" | "ready" | "failed" | "unavailable";
+export type Activity = "speaking" | "transcribing" | "idle";
+
+export interface Device {
+  id: string;
+  name: string;
+  source: Source;
+  is_default: boolean;
+  sample_rate: number;
+  channels: number;
+  available: boolean;
+}
+
+export interface Segment {
+  id: string;
+  session_id: string;
+  source: Source;
+  speaker: string;
+  stream_epoch: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  confidence: number | null;
+  language_detected: string | null;
+}
+
+export interface Interim {
+  utterance_id: string;
+  session_id: string;
+  source: Source;
+  speaker: string;
+  stream_epoch: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface Session {
+  id: string;
+  title: string;
+  mode: Mode;
+  language: string;
+  created_at: string;
+  ended_at: string | null;
+  elapsed_ms: number;
+  active_duration_ms: number;
+  status: SessionStatus;
+  notes_status: NotesStatus;
+  notes_error: string | null;
+  partial_reason: string | null;
+  mic_name: string;
+  system_name: string;
+  stt_provider: string;
+  notes_provider: string | null;
+  segment_count: number;
+}
+
+export interface EvidenceStatement {
+  text: string;
+  evidence_segment_ids: string[];
+}
+
+export interface ActionItem {
+  task: string;
+  owner: string | null;
+  due_date_text: string | null;
+  evidence_segment_ids: string[];
+}
+
+export interface Notes {
+  schema_version: 1;
+  provider: string;
+  model: string;
+  generated_at: string;
+  summary: EvidenceStatement[];
+  decisions: EvidenceStatement[];
+  action_items: ActionItem[];
+}
+
+export interface ApiErrorDetail {
+  code: string;
+  message: string;
+  retryable: boolean;
+  request_id: string | null;
+}
+
+export interface Snapshot {
+  backend_instance_id: string;
+  last_seq: number;
+  state: RecordingState;
+  active_session: Session | null;
+  capture_active: boolean;
+  elapsed_ms: number;
+  active_duration_ms: number;
+  interims: Interim[];
+  error: ApiErrorDetail | null;
+  replay_mode: boolean;
+}
+
+export interface Readiness {
+  online_ready: boolean;
+  offline_ready: boolean;
+  notes_ready: boolean;
+  stt_provider: string | null;
+  stt_model: string | null;
+  notes_provider: string | null;
+  languages: Language[];
+  capabilities: { interim_results: boolean; diarization: boolean; word_timestamps: boolean };
+  notice_version: string;
+  replay_mode: boolean;
+  issues: { code: string; message: string }[];
+}
+
+export interface Settings {
+  mic_device_id: string | null;
+  system_device_id: string | null;
+  language: Language;
+  default_mode: Mode;
+}
+
+export interface SessionListItem {
+  session: Session;
+  snippet: string | null;
+}
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface EventEnvelope<T = Record<string, unknown>> {
+  v: 1;
+  backend_instance_id: string;
+  seq: number;
+  type: string;
+  session_id: string | null;
+  at: string;
+  payload: T;
+}
+
+// ---- app-level (Electron main) types ----
+
+export type BackendStatus = "starting" | "ready" | "failed" | "stopped";
+
+export interface AppStatus {
+  backend: BackendStatus;
+  backend_error: string | null;
+  events_connected: boolean;
+  shortcuts: ShortcutStatus[];
+  data_dir: string;
+  version: string;
+}
+
+export interface ShortcutStatus {
+  action: "start" | "pauseResume" | "stop" | "toggleCaptions";
+  accelerator: string;
+  label: string;
+  registered: boolean;
+}
+
+export interface OverlayPrefs {
+  fontSize: number; // px, 14-28
+  opacity: number; // background opacity 0.6-1
+}
+
+export interface StartRequest {
+  mic_device_id: string;
+  system_device_id: string;
+  language: Language;
+  title?: string;
+}
+
+// Result envelope for every IPC call. The renderer never sees raw exceptions.
+export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: ApiErrorDetail };
+
+// Messages pushed from main to renderers.
+export type MainPush =
+  | { kind: "event"; event: EventEnvelope }
+  | { kind: "snapshot"; snapshot: Snapshot }
+  | { kind: "app-status"; status: AppStatus }
+  | { kind: "open-consent" }
+  | { kind: "navigate"; to: "record" | "library" | "settings"; sessionId?: string }
+  | { kind: "overlay-prefs"; prefs: OverlayPrefs };
+
+export const NOTICE_VERSION = "1";
+export const LANGUAGE_LABELS: Record<Language, string> = { en: "English", hi: "Hindi", hinglish: "Hinglish" };
+
+export interface VinxaBridge {
+  getAppStatus(): Promise<IpcResult<AppStatus>>;
+  getReadiness(): Promise<IpcResult<Readiness>>;
+  listDevices(): Promise<IpcResult<{ devices: Device[] }>>;
+  getSettings(): Promise<IpcResult<Settings>>;
+  updateSettings(patch: Partial<Settings>): Promise<IpcResult<Settings>>;
+  getSnapshot(): Promise<IpcResult<Snapshot>>;
+  confirmConsentAndStart(req: StartRequest): Promise<IpcResult<{ session_id: string; state: RecordingState }>>;
+  pause(): Promise<IpcResult<{ state: RecordingState }>>;
+  resume(): Promise<IpcResult<{ state: RecordingState }>>;
+  stop(): Promise<IpcResult<{ session_id: string; state: RecordingState }>>;
+  acknowledgeError(): Promise<IpcResult<Snapshot>>;
+  listSessions(q: string, offset: number): Promise<IpcResult<Page<SessionListItem>>>;
+  getSession(id: string): Promise<IpcResult<{ session: Session; notes: Notes | null }>>;
+  listSegments(id: string): Promise<IpcResult<Page<Segment>>>;
+  renameSession(id: string, title: string): Promise<IpcResult<Session>>;
+  retryNotes(id: string): Promise<IpcResult<{ session_id: string }>>;
+  exportMarkdown(id: string): Promise<IpcResult<{ saved: boolean; path: string | null }>>;
+  deleteSession(id: string): Promise<IpcResult<{ deleted: boolean }>>;
+  showCaptions(): Promise<IpcResult<null>>;
+  hideCaptions(): Promise<IpcResult<null>>;
+  showDashboard(): Promise<IpcResult<null>>;
+  getOverlayPrefs(): Promise<IpcResult<OverlayPrefs>>;
+  setOverlayPrefs(prefs: Partial<OverlayPrefs>): Promise<IpcResult<OverlayPrefs>>;
+  resetOverlayPosition(): Promise<IpcResult<null>>;
+  openDataFolder(): Promise<IpcResult<null>>;
+  onPush(listener: (msg: MainPush) => void): () => void;
+}
+
+// IPC channel names (allowlist). Main rejects anything else.
+export const IPC = {
+  getAppStatus: "vinxa:get-app-status",
+  getReadiness: "vinxa:get-readiness",
+  listDevices: "vinxa:list-devices",
+  getSettings: "vinxa:get-settings",
+  updateSettings: "vinxa:update-settings",
+  getSnapshot: "vinxa:get-snapshot",
+  confirmConsentAndStart: "vinxa:consent-start",
+  pause: "vinxa:pause",
+  resume: "vinxa:resume",
+  stop: "vinxa:stop",
+  acknowledgeError: "vinxa:ack-error",
+  listSessions: "vinxa:list-sessions",
+  getSession: "vinxa:get-session",
+  listSegments: "vinxa:list-segments",
+  renameSession: "vinxa:rename-session",
+  retryNotes: "vinxa:retry-notes",
+  exportMarkdown: "vinxa:export-markdown",
+  deleteSession: "vinxa:delete-session",
+  showCaptions: "vinxa:show-captions",
+  hideCaptions: "vinxa:hide-captions",
+  showDashboard: "vinxa:show-dashboard",
+  getOverlayPrefs: "vinxa:get-overlay-prefs",
+  setOverlayPrefs: "vinxa:set-overlay-prefs",
+  resetOverlayPosition: "vinxa:reset-overlay-position",
+  openDataFolder: "vinxa:open-data-folder",
+  push: "vinxa:push",
+} as const;

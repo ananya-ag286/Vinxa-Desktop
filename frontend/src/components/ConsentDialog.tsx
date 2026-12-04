@@ -1,0 +1,69 @@
+import { Mic, Volume2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { LANGUAGE_LABELS, type Language } from "../../../electron/shared/contract";
+import { Button, Dialog } from "./ui";
+
+export interface ConsentDetails {
+  micName: string;
+  systemName: string;
+  language: Language;
+  sttProvider: string;
+  notesProvider: string | null;
+}
+
+/** Recording consent. Cancel has initial focus; Start stays disabled until the checkbox is ticked. */
+export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm }: {
+  open: boolean; details: ConsentDetails; busy: boolean; error: string | null; onCancel: () => void; onConfirm: () => void;
+}) {
+  const [agreed, setAgreed] = useState(false);
+  useEffect(() => {
+    if (open) setAgreed(false); // fresh confirmation every time; never remembered
+  }, [open]);
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => !busy && onCancel()}
+      title="Start recording?"
+      width={520}
+      description="Everyone in this conversation should know it is being recorded and agree to it."
+      footer={
+        <>
+          <Button onClick={onCancel} disabled={busy} data-autofocus>Cancel</Button>
+          <Button variant="record" onClick={onConfirm} disabled={!agreed} busy={busy}>Start recording</Button>
+        </>
+      }
+    >
+      <div className="space-y-3 text-[13px] text-ink-2">
+        <div className="divide-y divide-line rounded-md border border-line">
+          <div className="flex items-center gap-2.5 px-3 py-2">
+            <Mic size={15} className="text-muted" aria-hidden />
+            <span className="text-muted">Microphone</span>
+            <span className="ml-auto truncate font-medium text-ink" title={details.micName}>{details.micName}</span>
+          </div>
+          <div className="flex items-center gap-2.5 px-3 py-2">
+            <Volume2 size={15} className="text-muted" aria-hidden />
+            <span className="text-muted">Computer audio</span>
+            <span className="ml-auto truncate font-medium text-ink" title={details.systemName}>{details.systemName}</span>
+          </div>
+        </div>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>Vinxa captures your microphone and <strong className="font-semibold text-ink">all sound played on this output</strong>, including notifications and other apps.</li>
+          <li>Live audio is sent to <strong className="font-semibold text-ink">{details.sttProvider}</strong> for {LANGUAGE_LABELS[details.language]} transcription.</li>
+          {details.notesProvider ? (
+            <li>When you stop, the transcript text is sent to <strong className="font-semibold text-ink">{details.notesProvider}</strong> to write notes.</li>
+          ) : (
+            <li>Meeting notes are not configured, so the transcript stays on this PC.</li>
+          )}
+          <li>Sessions are saved on this PC. Providers may keep data under their own policies.</li>
+        </ul>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line bg-canvas px-3 py-2.5">
+          <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[var(--color-accent)]" checked={agreed}
+            onChange={(e) => setAgreed(e.target.checked)} />
+          <span className="text-ink">I have told everyone in this conversation and have their permission to record and process it as described.</span>
+        </label>
+        {error && <p role="alert" className="text-[13px] font-medium text-rec">{error}</p>}
+      </div>
+    </Dialog>
+  );
+}

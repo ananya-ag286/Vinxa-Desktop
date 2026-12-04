@@ -94,8 +94,10 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
 
     def recover() -> None:
         for s in repo.sessions_with_status(("recording", "paused")):
-            _, count = repo.list_segments(s.id)
+            segs, count = repo.list_segments(s.id)
+            last_ms = max((g.end_ms for g in segs), default=0)  # best known duration after a hard kill
             repo.update_session(s.id, status="partial" if count else "failed",
+                                elapsed_ms=max(s.elapsed_ms, last_ms), active_duration_ms=max(s.active_duration_ms, last_ms),
                                 partial_reason="The app closed unexpectedly while recording." if count else None,
                                 notes_status="failed" if count else "unavailable",
                                 notes_error="Notes were not generated. Retry to generate them." if count else
@@ -325,6 +327,24 @@ def _setup_logging(config: Config) -> None:
         pass
 
 
+def _acquire_instance_lock(data_dir):
+    """Exclusive OS lock on <data_dir>/backend.lock, held for the process lifetime (released on exit/crash)."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(data_dir / "backend.lock", "a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
 def main(argv: list[str] | None = None) -> None:
     import uvicorn
 
@@ -339,6 +359,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     config = load_config(args.data_dir)
     _setup_logging(config)
+    lock = _acquire_instance_lock(config.data_dir)
+    if lock is None:
+        # Another backend owns this database; its startup recovery must not touch a live session.
+        print("VINXA_FATAL another Vinxa backend is already running", flush=True)
+        sys.exit(3)
     devices, stt, notes_provider = build_providers(config, args.dev)
     repo = Repository(config.data_dir / "vinxa.db")
     app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token)
