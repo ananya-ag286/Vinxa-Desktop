@@ -60,6 +60,14 @@ No raw audio file by default. Only in-memory bounded audio buffers are needed; d
 
 Electron starts only one backend child; use a Windows-compatible spawn with explicit executable/args, no shell. Choose an ephemeral port by binding in backend (not guessing a free port), report a ready message to main through controlled stdout/pipe. Main generates a random per-launch bearer token (at least 256 bits), passes it privately to child, never renderer. Bind 127.0.0.1, single Uvicorn worker, authenticate all endpoints including WS upgrade; reject unexpected origins/hosts, no permissive CORS. Renderer has no direct access to backend token or cloud key; Electron main makes authenticated requests and fans out typed events. Local token protects against incidental loopback callers, not an attacker with same-user memory access. Use dedicated main/preload code, context isolation, sandbox, nodeIntegration false, CSP, packaged local content, validate IPC sender and args.
 
+**As built (Phase 1):**
+
+- Electron main spawns `backend\.venv\Scripts\python.exe -m app.main --data-dir <userData>\data` with no shell. It writes a random 256-bit token as the first stdin line and keeps stdin open. The backend binds `127.0.0.1:0` and prints `VINXA_READY {"port":N}`. If stdin closes (quit or Electron crash), the backend saves and exits, so no orphaned capture process is left (verified by hard-killing Electron).
+- Every REST call and the event WebSocket carry `Authorization: Bearer <token>`. The backend rejects any request with a browser `Origin` header or a non-loopback `Host`.
+- An OS file lock on `data\backend.lock` prevents a second backend from opening the same database. Electron also enforces a single app instance.
+- The renderer is served from a custom `app://vinxa` protocol (path-traversal checked), with a strict CSP (`script-src 'self'`), `sandbox`, `contextIsolation` and no Node integration. Navigation, new windows, webviews and permission requests are denied. IPC handlers check that the sender is a Vinxa window on an allowed origin and validate every argument.
+- Windows: the dashboard (custom title bar), an independent frameless caption overlay (`alwaysOnTop` at `screen-saver` level, skip-taskbar, shown inactive so it never steals focus, placement remembered and recovered if off-screen), and a small non-focusable recording badge. The badge appears whenever capture is active and the overlay is hidden. A tray icon reflects the recording state.
+
 Main waits for health/contract version, then enables controls. If child crashes, show backend disconnected, stop recording indicator only when capture known stopped (or clearly say unknown/error), recover persisted segments on restart; no automatic recording restart. Main quit requests bounded shutdown and kills orphan child if necessary; Windows child/job cleanup needs verification. Prevent multiple app instances and multiple active sessions. During recording dashboard close hides; explicit Quit asks stop/save or cancel.
 
 ## 4. State machine (backend authority)
@@ -135,7 +143,7 @@ Gnani sessions end after 15 minutes, so each source connection is rotated at 14 
 
 ## 7. Storage, failure and risk
 
-SQLite under private app data dir; one writer with short transactions, migration versions, foreign keys, FTS index synchronized transactionally. Persist finals incrementally for crash recovery. Active session rows on startup become partial/failed, notes jobs pending become failed/retryable. No hidden backups or autosync. Deletion clears related rows, FTS, temp and caches; best-effort secure SQLite cleanup with verification and external copy limits. See BACKEND and PRIVACY.
+SQLite under the private app data dir (`%APPDATA%\Vinxa Desktop\data\vinxa.db`); one writer with short transactions, migration versions, foreign keys, FTS index synchronized transactionally. Persist finals incrementally for crash recovery. Active session rows on startup become partial/failed, notes jobs pending become failed/retryable. No hidden backups or autosync. Deletion clears related rows, FTS, temp and caches; best-effort secure SQLite cleanup with verification and external copy limits. See BACKEND and PRIVACY.
 
 Known provider limitations (Gnani Realtime, checked 2026-12-04): no interim text (captions appear when each utterance ends; the overlay shows a live "Speaking…" cue meanwhile); no diarization (labels are You for the microphone and Remote for system audio; several remote voices share Remote); no word timestamps; mono only; 15-minute sessions; 1 request/s and 20 concurrent WebSockets per key on Free/Pay-as-you-go plans. Two connections per session fit these limits. Billing is per hour of audio per connection.
 
