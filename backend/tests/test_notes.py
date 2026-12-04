@@ -69,6 +69,18 @@ def test_code_fenced_json_accepted():
     assert validate_output(raw, id_map).summary == []
 
 
+def test_decisions_restating_action_items_are_removed():
+    from app.models import ActionItem, EvidenceStatement
+    from app.notes.generator import drop_decisions_that_restate_tasks
+    ev = [MEETING[0].id]
+    decisions = [EvidenceStatement(text="Use the blue dashboard design for the review.", evidence_segment_ids=ev),
+                 EvidenceStatement(text="Update the recording controls by Friday.", evidence_segment_ids=ev)]
+    actions = [ActionItem(task="Update the recording controls", owner="You", due_date_text="Friday",
+                          evidence_segment_ids=ev)]
+    kept = drop_decisions_that_restate_tasks(decisions, actions)
+    assert [d.text for d in kept] == ["Use the blue dashboard design for the review."]
+
+
 async def test_invalid_output_retried_once_then_fails():
     provider = FakeNotesProvider(responses=["not json", "still not json"])
     with pytest.raises(NotesError) as e:

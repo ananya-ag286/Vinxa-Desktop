@@ -42,11 +42,14 @@ CONNECT_TIMEOUT_S = 10.0
 RECONNECT_DELAYS = (0.5, 1.0, 2.0)
 RECONNECT_KEEP_BYTES = BYTES_PER_SECOND  # after an outage, older buffered audio is dropped (reported as a gap)
 
+# Live-verified 2026-12-04: Realtime rejects a language list ("exactly one locale is required"), although the
+# docs and REST accept one. Hinglish therefore uses hi-IN + codemix (Hindi in Devanagari, English in Latin).
 LANGUAGES: dict[str, tuple[str, str]] = {
     "en": ("en-IN", "transcribe"),
     "hi": ("hi-IN", "transcribe"),
-    "hinglish": ("hi-IN,en-IN", "codemix"),
+    "hinglish": ("hi-IN", "codemix"),
 }
+MIN_SPEECH_S = 0.1   # Gnani default x-min-speech-ms: speech_start is emitted this long after voice onset
 VAD_THRESHOLD = {"mic": "0.5", "system": "0.6"}
 FATAL_CODES = {"PROVIDER_AUTH_FAILED", "PROVIDER_FORBIDDEN", "PROVIDER_REJECTED"}
 
@@ -116,6 +119,8 @@ class _Conn:
     sent_bytes: int = 0
     end_mark: int | None = None       # sent_bytes when `processing` arrived (or commit was sent)
     end_by_commit: bool = False       # commit has no trailing VAD silence to subtract
+    start_marks: dict = field(default_factory=dict)  # utterance_id -> sent_bytes at speech_start
+    start_fifo: list = field(default_factory=list)   # fallback when utterance ids are absent
     open_utterance: bool = False
     last_start_s: float = 0.0
     closing: bool = False
@@ -426,6 +431,11 @@ class GnaniStream:
                 kind = msg.get("type")
                 if kind == "speech_start":
                     conn.open_utterance = True
+                    uid = msg.get("utterance_id")
+                    if uid:
+                        conn.start_marks[str(uid)] = conn.sent_bytes
+                    else:
+                        conn.start_fifo.append(conn.sent_bytes)
                     await self._activity("speaking")
                 elif kind == "processing":
                     conn.end_mark = conn.sent_bytes
@@ -453,10 +463,25 @@ class GnaniStream:
             self._start_reconnect(conn)  # includes an early 1001 if rotation did not happen in time
 
     async def _handle_transcript(self, conn: _Conn, msg: dict) -> None:
-        end_mark = conn.end_mark if conn.end_mark is not None else conn.sent_bytes
+        def num(key: str) -> float:
+            try:
+                return max(0.0, float(msg.get(key) or 0) / 1000)
+            except (TypeError, ValueError):
+                return 0.0
+
+        # End: Prisma v3.0 Realtime sends no `processing` (live-verified), so work back from receipt time:
+        # bytes sent now - provider transcription `latency` - trailing VAD silence. A commit has no silence.
+        if conn.end_mark is not None:
+            end_bytes, latency_s = conn.end_mark, 0.0
+        else:
+            end_bytes, latency_s = conn.sent_bytes, num("latency")
         silence_s = 0.0 if conn.end_by_commit else MIN_SILENCE_MS / 1000
+        uid = msg.get("utterance_id")
+        start_bytes = conn.start_marks.pop(str(uid), None) if uid else None
+        if start_bytes is None and conn.start_fifo:
+            start_bytes = conn.start_fifo.pop(0)
         conn.end_mark, conn.end_by_commit = None, False
-        conn.open_utterance = False
+        conn.open_utterance = bool(conn.start_marks or conn.start_fifo)
         conn.utterance_done.set()
         text = " ".join(str(msg.get("text") or "").split())
         segment_id = str(msg.get("segment_id") or f"{conn.request_id}-seg-{msg.get('segment_index')}")
@@ -464,13 +489,13 @@ class GnaniStream:
             await self._activity("idle")
             return
         self._seen_segments.add(segment_id)
-        end_s = max(0.0, (conn.base_bytes + end_mark) / BYTES_PER_SECOND - silence_s)
-        try:
-            duration_s = max(0.0, float(msg.get("audio_duration_ms") or 0) / 1000)
-        except (TypeError, ValueError):
-            duration_s = 0.0
-        start_s = max(conn.last_start_s, end_s - duration_s)
-        end_s = max(end_s, start_s)
+        end_s = max(0.0, (conn.base_bytes + end_bytes) / BYTES_PER_SECOND - latency_s - silence_s)
+        if start_bytes is not None:
+            # Start: speech_start arrives about x-min-speech-ms after voice onset.
+            start_s = max(0.0, (conn.base_bytes + start_bytes) / BYTES_PER_SECOND - MIN_SPEECH_S)
+        else:
+            start_s = end_s - num("audio_duration_ms")  # fallback; observed ~0.8 s early (includes padding)
+        start_s = min(max(conn.last_start_s, start_s), end_s)
         conn.last_start_s = start_s
         lang = msg.get("detected_language_code")
         await self._on_result(SttResult(is_final=True, text=text, start_s=start_s, end_s=end_s,

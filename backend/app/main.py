@@ -78,7 +78,8 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
         devices = WasapiDeviceProvider()
     stt = GnaniProvider(config.gnani_api_key, config.gnani_model) if config.gnani_api_key else None
     notes = (OpenAICompatibleProvider(config.notes_base_url, config.notes_api_key, config.notes_model,
-                                      config.notes_provider_name, config.notes_response_format)
+                                      config.notes_provider_name, config.notes_response_format,
+                                      reasoning_effort=config.notes_reasoning_effort)
              if config.notes_ready and config.notes_api_key and config.notes_model else None)
     return devices, stt, notes
 

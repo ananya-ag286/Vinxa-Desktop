@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+GNANI_LLM_HOST = "api.vachana.ai"
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
@@ -32,6 +33,7 @@ def _provider_name(base_url: str) -> str:
         "api.groq.com": "Groq",
         "api.mistral.ai": "Mistral",
         "openrouter.ai": "OpenRouter",
+        GNANI_LLM_HOST: "Gnani AI (Evon)",
     }
     return known.get(host, host or "notes provider")
 
@@ -46,6 +48,7 @@ class Config:
     notes_model: str | None = None
     notes_response_format: str = "json_schema"
     notes_provider_name: str = "OpenAI"
+    notes_reasoning_effort: str | None = None
     log_level: str = "INFO"
     # Developer-only replay sources. Never honored in packaged builds (Electron does not pass them).
     dev_replay_mic: Path | None = None
@@ -83,13 +86,19 @@ def load_config(data_dir: str | None = None, env: dict[str, str] | None = None,
     fmt = get("NOTES_RESPONSE_FORMAT") or "json_schema"
     if fmt not in ("json_schema", "json_object"):
         fmt = "json_schema"
+    gnani_key = get("GNANI_API_KEY")
+    is_gnani_llm = (urlparse(base_url).hostname or "").lower() == GNANI_LLM_HOST
+    # Gnani Evon uses the same key as Gnani STT; reuse it instead of copying the secret into a second variable.
+    notes_key = get("NOTES_API_KEY") or (gnani_key if is_gnani_llm else None)
+    effort = get("NOTES_REASONING_EFFORT") or ("none" if is_gnani_llm else None)
     replay_mic = get("VINXA_DEV_REPLAY_MIC")
     replay_sys = get("VINXA_DEV_REPLAY_SYSTEM")
     return Config(
         data_dir=resolved_dir,
-        gnani_api_key=get("GNANI_API_KEY"),
+        gnani_api_key=gnani_key,
         gnani_model=get("GNANI_MODEL") or "prisma-v3.0",
-        notes_api_key=get("NOTES_API_KEY"),
+        notes_api_key=notes_key,
+        notes_reasoning_effort=effort,
         notes_base_url=base_url,
         notes_model=get("NOTES_MODEL"),
         notes_response_format=fmt,

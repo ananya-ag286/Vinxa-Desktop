@@ -6,6 +6,7 @@ valid evidence are discarded; owners not supported by evidence are cleared to nu
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -32,7 +33,7 @@ Each transcript line has the form: [ID] (mm:ss) Speaker: text
 
 Return JSON with:
 - summary: 2-6 concise factual statements about what was discussed.
-- decisions: only things the participants explicitly agreed or decided. Tentative ideas ("maybe", "we could", questions) are NOT decisions. Empty list if none.
+- decisions: choices the group explicitly agreed or decided ("we decided", "let's go with", "agreed"). A decision says WHAT was chosen, not who will do a task. Do not list action items, task assignments or meeting scheduling as decisions; those belong in action_items. Tentative ideas ("maybe", "we could", questions) are NOT decisions. Empty list if none.
 - action_items: concrete tasks someone committed to or was asked to do.
   - owner: the person's name only if a name is stated in the transcript for that task; or the speaker label (e.g. "You", "Remote Speaker 1") when that speaker commits to the task themselves ("I will..."). Otherwise null. Never guess.
   - due_date_text: the deadline exactly as spoken ("Friday", "by end of week"), otherwise null. Never invent dates.
@@ -87,13 +88,15 @@ class OpenAICompatibleProvider:
     """Chat Completions over HTTPS. Works with OpenAI, Gemini's OpenAI endpoint, Groq, etc."""
 
     def __init__(self, base_url: str, api_key: str, model: str, name: str, response_format: str = "json_schema",
-                 timeout_s: float = 90.0) -> None:
+                 timeout_s: float = 120.0, reasoning_effort: str | None = None, max_tokens: int = 4000) -> None:
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.model = model
         self.name = name
         self.response_format = response_format
         self.timeout_s = timeout_s
+        self.reasoning_effort = reasoning_effort  # Gnani Evon: "none" disables default thinking
+        self.max_tokens = max_tokens
 
     async def complete(self, system: str, user: str) -> str:
         if self.response_format == "json_schema":
@@ -102,27 +105,62 @@ class OpenAICompatibleProvider:
         else:
             fmt = {"type": "json_object"}
             system = system + "\n\nRespond with a single JSON object with keys summary, decisions, action_items."
-        body = {"model": self.model, "temperature": 0.1, "response_format": fmt,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-                resp = await client.post(f"{self.base_url}/chat/completions", json=body,
-                                         headers={"Authorization": f"Bearer {self._api_key}"})
-        except httpx.HTTPError:
-            raise NotesError("NOTES_PROVIDER_UNAVAILABLE", "Could not reach the notes provider.") from None
+        body: dict[str, Any] = {"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
+                                "response_format": fmt,
+                                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
+        resp = None
+        for attempt in range(3):  # 1 request/s limits (Gnani Evon): short backoff on 429 RATE_LIMITED only
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+                    resp = await client.post(f"{self.base_url}/chat/completions", json=body,
+                                             headers={"Authorization": f"Bearer {self._api_key}"})
+            except httpx.HTTPError:
+                raise NotesError("NOTES_PROVIDER_UNAVAILABLE", "Could not reach the notes provider.") from None
+            if resp.status_code == 429 and _error_code(resp) in (None, "RATE_LIMITED") and attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        assert resp is not None
+        code = _error_code(resp)
         if resp.status_code in (401, 403):
             raise NotesError("NOTES_AUTH_FAILED", "The notes provider rejected the API key.")
         if resp.status_code == 429:
-            raise NotesError("NOTES_QUOTA", "The notes provider rate limit or quota was reached.")
+            if code and "quota" in code.lower():
+                raise NotesError("NOTES_QUOTA", "The notes provider's daily token quota is used up. Retry after it resets.")
+            raise NotesError("NOTES_QUOTA", "The notes provider rate limit was reached. Try again shortly.")
+        if resp.status_code == 400 and code == "content_filter":
+            raise NotesError("NOTES_REFUSED", "The notes provider's safety filter declined this transcript.")
+        if resp.status_code == 400 and code == "context_length_exceeded":
+            raise NotesError("NOTES_TOO_LONG", "The transcript is too long for the notes provider.")
         if resp.status_code >= 400:
             raise NotesError("NOTES_PROVIDER_ERROR", f"The notes provider returned HTTP {resp.status_code}.")
         try:
-            choice = resp.json()["choices"][0]["message"]
+            first = resp.json()["choices"][0]
+            choice = first["message"]
         except (ValueError, KeyError, IndexError, TypeError):
             raise NotesError("NOTES_INVALID_OUTPUT", "The notes provider returned an unexpected response.") from None
-        if choice.get("refusal"):
-            raise NotesError("NOTES_REFUSED", "The notes provider declined to process this transcript.")
+        finish = first.get("finish_reason")
+        if choice.get("refusal") or finish == "content_filter":
+            raise NotesError("NOTES_REFUSED", "The notes provider's safety filter declined this transcript.")
+        if finish == "length":
+            raise NotesError("NOTES_INVALID_OUTPUT", "The notes reply was cut off before it was complete.")
         return choice.get("content") or ""
+
+
+def _error_code(resp: httpx.Response) -> str | None:
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    if isinstance(body.get("error"), dict):
+        return body["error"].get("code") or body["error"].get("type")
+    if isinstance(body.get("detail"), dict):
+        return body["detail"].get("error_code")
+    return None
 
 
 # ---------------------------------------------------------------- validation
@@ -268,5 +306,27 @@ async def generate_notes(provider: NotesProvider, segments: list[Segment]) -> No
         summary += result.summary
         decisions += result.decisions
         actions += result.action_items
+    decisions = drop_decisions_that_restate_tasks(decisions, actions)
     return Notes(provider=provider.name, model=provider.model, generated_at=utc_now(),
                  summary=summary[:MAX_ITEMS], decisions=decisions[:MAX_ITEMS], action_items=actions[:MAX_ITEMS])
+
+
+_STOP = {"the", "a", "an", "to", "for", "of", "by", "on", "and", "will", "we", "i", "is", "be", "in", "at", "it"}
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"\w+", text.lower()) if w not in _STOP}
+
+
+def drop_decisions_that_restate_tasks(decisions: list[EvidenceStatement],
+                                      actions: list[ActionItem]) -> list[EvidenceStatement]:
+    """A 'decision' that is really an action item (same words, e.g. 'Update the controls by Friday') is removed;
+    the action item already carries it with owner and due date."""
+    task_words = [_content_words(f"{a.task} {a.due_date_text or ''}") for a in actions]
+    kept = []
+    for d in decisions:
+        words = _content_words(d.text)
+        if words and any(len(words & t) / len(words) >= 0.75 for t in task_words if t):
+            continue
+        kept.append(d)
+    return kept

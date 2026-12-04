@@ -33,7 +33,7 @@ flowchart TD
   end
   subgraph CLOUD[Third-party cloud - online mode only]
     GN[Gnani AI Prisma v3.0 Realtime STT<br/>wss://api.vachana.ai/stt/v3/stream]
-    LLM[Approved LLM notes provider - TBD]
+    LLM[Gnani Evon v3.5 notes - OpenAI-compatible Chat Completions<br/>api.vachana.ai/v1]
   end
   R -->|Online: 16 kHz PCM, 1,024-byte frames every 32 ms, one WSS per source| GN
   GN -->|Final text per utterance + speech activity| N

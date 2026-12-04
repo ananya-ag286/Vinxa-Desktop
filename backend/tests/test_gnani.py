@@ -118,7 +118,7 @@ async def test_headers_language_mapping_and_exact_paced_frames():
         await stream.finish(1)
     h = server.conns[0]["headers"]
     assert h["x-api-key-id"] == "secret-key" and h["model"] == "prisma-v3.0"
-    assert h["language_code"] == "hi-IN,en-IN" and h["format"] == "codemix"
+    assert h["language_code"] == "hi-IN" and h["format"] == "codemix"  # Realtime rejects language lists
     assert h["x-sample-rate"] == "16000" and h["x-idle-timeout-sec"] == "900"
     assert h["x-api-request-id"] == "sess-system-1-1" and h["x-min-silence-ms"] == "600"
     frames = server.conns[0]["frames"]
@@ -190,6 +190,29 @@ async def test_transcript_timestamps_activity_and_dedupe():
     assert abs(r.end_s - 1.0) < 0.1 and abs(r.start_s - 0.2) < 0.1
     assert rec.activity[:3] == ["speaking", "transcribing", "idle"]
     assert rec.failures == []
+
+
+async def test_timestamps_without_processing_message_use_speech_start_and_latency():
+    """Prisma v3.0 Realtime (live) sends speech_start and transcript, but no processing message."""
+    async def script(index, rec, ws, text=None):
+        if text is not None:
+            return
+        if rec["received"] == 1024 * 20:  # 0.64 s sent
+            await ws.send(json.dumps({"type": "speech_start", "utterance_id": "u1"}))
+        if rec["received"] == 1024 * 70:  # 2.24 s sent; transcription took 300 ms
+            msg = json.loads(transcript("Okay.", "r-seg-1", duration_ms=1500))
+            msg.update(latency=300, utterance_id="u1")
+            await ws.send(json.dumps(msg))
+
+    async with FakeGnani(script=script) as server:
+        rec = Recorder()
+        stream = make_stream(server.url, rec)
+        await stream.connect()
+        await feed_realtime(stream, 2.5)
+        await stream.finish(1)
+    r = rec.results[0]
+    assert abs(r.start_s - (0.64 - 0.1)) < 0.1          # speech_start minus min speech duration
+    assert abs(r.end_s - (2.24 - 0.3 - 0.6)) < 0.1      # receipt minus latency minus VAD silence
 
 
 async def test_finish_commits_and_waits_for_last_transcript():
