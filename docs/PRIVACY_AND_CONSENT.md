@@ -1,0 +1,59 @@
+# Privacy and consent note — submission draft and implementation requirements
+
+Vinxa Desktop, Windows-first hackathon prototype | 2026-12-04 (updated: online STT provider is Gnani AI) | Describes intended behavior; revise against actual implementation and provider terms before showcase. Owner/mentor review pending. This is a product data-handling note, not a legal compliance certification.
+
+## Public-facing summary (for jury)
+
+Vinxa asks the user to confirm that participants know about and agree to recording before opening the microphone or selected playback endpoint. A visible recording indicator remains throughout capture, including when captions are hidden. The user can pause or stop at any time. In online mode, live audio is streamed to Gnani AI (Prisma v3.0 speech-to-text) and final transcript text is sent to the approved notes provider; session records stay in a local database. Offline transcription is planned after core and will use a provisioned local multilingual Whisper model without cloud fallback; any future automatic switching will only move from online to offline, never silently to the cloud. Users can export their notes and permanently remove the app-managed session and associated transcript/notes. Deletion does not erase independently saved exports, provider-held records, OS backups or guarantee forensic erasure. The Phase 1 database is not encrypted at rest. Final provider names, policies and verified behavior must be filled before submission.
+
+## Consent flow and wording
+
+Every start path (dashboard, hotkey, tray) opens the same prompt before actual capture. Enumerate devices without recording. Consent dialog example:
+
+> Vinxa will capture your microphone and all sound played through the selected Windows audio output, which may include notifications and other apps. In Online mode, live audio from both sources is streamed to Gnani AI for transcription, and finalized text is sent to [approved notes provider] to generate notes. Sessions are saved on this device; online providers may retain data according to their policies. Please tell everyone being recorded and obtain their permission. Stop if anyone withdraws consent. Do not record sensitive or unauthorized conversations.
+>
+> [ ] I have informed the participants and have permission to record and process this conversation using the displayed mode and providers.
+>
+> [Cancel] [Start recording]
+
+For offline mode, replace cloud notice with local-processing notice and confirm model is ready; never claim offline notes if unavailable. Consent button disabled until explicit check, default cancel; cancel or closing modal performs no capture. No permanent “always consent” preference. Record local receipt version, time, mode, selected devices and provider identity; do not store participant personal names solely as consent proof. Receipt is not evidence of other participants' actual permission; user must obtain it. Resume same session only with unchanged scope; if new participants/withdrawal, stop and re-confirm as appropriate. Auto-detection stretch only prompts, never auto-starts. Consent for diagnostic mic tests if they capture audio. No recordings of non-consenting bystanders in demo.
+
+## Recording visibility
+
+Indicator visible before opening sources and throughout active capture, including start/pausing transitions until capture confirmed off; explicitly distinguish paused, stopping, processing, error. Tray status and overlay are synchronized; if tray hidden by OS or overlay closed, maintain compact on-screen recording badge. No background capture without indicator. Pause releases/stops both streams, discards newly arriving frames, no data captured/sent for paused interval. Stop halts both immediately and boundedly finalizes already accepted audio. App quit cannot silently leave recording. If backend state unknown, show warning and terminate capture child safely. User can stop recording from hotkey, tray or visible controls; never require internet to stop.
+
+## Data inventory and boundaries
+
+| Data | Online mode | Offline mode after Phase 2 | Storage / retention |
+|---|---|---|---|
+| Microphone + system audio | Raw normalized frames to approved STT over TLS | Local model only | Bounded volatile buffers; no raw audio file by default, clear on stop; any future diagnostic audio explicitly consented and deleted |
+| Speech activity cue / interim text | Gnani sends only "speech started/processing" signals, no partial text | Local generated partials (Phase 2) | Volatile UI/backend state, never stored |
+| Final transcript | STT returns text; text sent to approved LLM for notes | Local STT and local notes only | SQLite, until user deletes |
+| Notes/summary/actions | Approved LLM returns structured notes | Local extractive/model if ready | SQLite, until user deletes |
+| Session metadata | Local, minimum necessary | Local | Title/date/duration/mode/device labels/consent receipt, deleted with session |
+| Search index | Local | Local | SQLite FTS5, deleted with session |
+| API credentials (`GNANI_API_KEY`, notes key) | Trusted backend only; sent only as the Gnani `X-API-Key-ID` header over TLS | Not needed for offline inference | Development: repository-root `.env` (gitignored; `.env.example` has empty placeholders). Packaged builds never contain a key; the user supplies their own (OS credential store preferred). Never in renderer, URLs, logs, screenshots or Git history |
+| Exports | User-selected local file | Same | User controls separate copy; not automatically removed |
+| Logs | Metadata-only | Metadata-only | Rotate, no speech/notes/keys; no analytics/telemetry by default |
+| Model files | Not needed | Explicit download/import before offline use | Local model folder, separate from sessions |
+
+No accounts, hosted user database, hidden analytics, auto cloud sync or CRM in MVP. Online mode needs network and explicitly sends content to providers; local storage does not mean data never leaves device. Verify provider retention/processing, access controls, contractual terms and account-specific settings before real data. Do not claim zero retention, HIPAA/GDPR/DPDP compliance or end-to-end encryption merely because TLS is used. For demo use a consented fictional business conversation with no sensitive data. If organization forbids cloud processing, wait for verified offline mode.
+
+## Provider register — must complete before build/demo
+
+| Provider | Purpose | Data | Status / reference |
+|---|---|---|---|
+| Gnani AI (Prisma v3.0 Realtime, `api.vachana.ai`) — selected 2026-12-04 (sponsored credits) | Online STT | Two separate mono 16 kHz PCM streams (mic, system), including silence while recording; session request IDs | Key via `GNANI_API_KEY` in the trusted backend only. Sponsored key, credit balance and account data controls not yet verified. The Gnani API docs (https://docs.gnani.ai/) do not state audio/transcript retention, training use or processing location; obtain this from Gnani/the sponsor before real meetings and record it here. Batch diarization (would upload a full recording) is not used |
+| Deepgram | — | — | Replaced by Gnani before any live use; no data was sent to Deepgram |
+| Notes provider TBD | Online notes | Final text, labels, timestamps, IDs | Select mentor-approved provider/model; OpenAI candidate data controls https://developers.openai.com/api/docs/guides/your-data ; not assumed selected |
+| faster-whisper with a local multilingual Whisper model / model distributor | Local speech/model provisioning | Download model files only; local speech input | Phase 2; verify license, origin, network disabled inference https://github.com/SYSTRAN/faster-whisper |
+
+Record chosen model, account configuration, endpoint, retention/training settings, documented deletion process, consent notice version and date. No external provider may be swapped without updating consent/architecture/docs. No offline-to-online fallback, no telemetry uploading transcript, no remote LLM from offline retry. Verify network with actual tests.
+
+## Permanent deletion workflow
+
+User selects saved session → confirmation explains irreversible app-managed deletion and external copies → backend checks not active/processing (or cancels and waits for notes job safely) → delete canonical session, segments, notes and FTS rows in transaction → delete app-owned temporary audio and caches, purge renderer/main memory references → checkpoint/truncate journals if WAL, use SQLite secure-delete and supported FTS5 cleanup/compaction → verify lookup and search absent → notify UI success and refresh. If cleanup fails, do not claim permanent success; report specific retryable state, retain minimal non-content cleanup marker if necessary, retry safely. Test restart and search; use synthetic fixture for storage forensic checks. No soft-delete trash or hidden app backup. Do not delete unrelated files or user exports. No raw audio file by default, but if implementation adds managed files, deletion must include them and handle file locks. External provider retention/deletion follows provider policy; explicitly disclose inability to guarantee remote erasure. Secure-delete is best effort for SQLite; SSD wear leveling, OS snapshots, crash dumps and third-party copies limit forensic claims. SQLite references: https://www.sqlite.org/pragma.html ; https://www.sqlite.org/fts5.html .
+
+## Technical safeguards and future work
+
+Loopback-only local API with random per-launch token, IPC allowlist, Electron isolation, sandbox, CSP, validated sender, local paths, parameterized SQL, no untrusted HTML, secrets redaction, dependency review, source repo secret scan. Restrict DB permissions to current user where practical. No encryption at rest in Phase 1; consider SQLCipher + OS-protected key and migration/deletion tests only after core and offline. Local accounts/other processes may access data if machine compromised. Overlay may appear in screen sharing; disclose and test any exclusion feature. No speaker biometric identification; generic labels only. Notes generated by AI may be wrong; evidence links and user review before sharing, no automated enterprise actions. Never send exports to CRM without explicit approval (Phase 3). Update this note, architecture, README and PROGRESS with every data/consent/provider change. Before submission replace proposed statements with verified behavior and list remaining limitations honestly.

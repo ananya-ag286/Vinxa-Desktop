@@ -1,0 +1,142 @@
+# System architecture
+
+Windows-first Electron + Python local desktop application. This document is the submission architecture diagram and the engineering reference. Render Mermaid on GitHub or export it to PNG/PDF for the jury. There is no hosted infrastructure: everything runs on the user's PC except the two disclosed cloud APIs used in online mode.
+
+Online speech-to-text uses **Gnani AI Prisma v3.0** over the Gnani Realtime WebSocket API (sponsored Escape Velocity 2.0 credits; changed from Deepgram on 2026-12-04 before any live use). Offline speech-to-text (Phase 2) uses a local multilingual Whisper model through faster-whisper.
+
+## 1. End-to-end component and data-flow diagram
+
+```mermaid
+flowchart TD
+  subgraph W[Windows device - trusted local app]
+    MIC[Microphone] --> CAP[PyAudioWPatch capture]
+    APPS[Meet / Teams / Zoom / other playback] --> EP[Selected WASAPI render endpoint]
+    EP --> CAP
+    CAP --> P[Per-source bounded queues + PCM conversion + clock mapping]
+    P --> R{Selected STT adapter}
+    R -->|Phase 2 local| OFF[Local multilingual Whisper - faster-whisper]
+    OFF --> N[Canonical transcript events]
+    N --> DB[(SQLite + FTS5 in user data)]
+    N --> EV[FastAPI event hub]
+    DB --> NOTES{Notes adapter on stop}
+    NOTES -->|Phase 2 local| LOCAL[Local notes engine]
+    LOCAL --> DB
+    DB --> API[FastAPI REST]
+    EV --> MAIN[Electron main: authenticated local WS/REST client]
+    MAIN <--> API
+    MAIN <--> PRE[Restricted preload IPC]
+    PRE <--> UI[React dashboard / library / settings / captions]
+    HOT[Tray + global hotkeys] --> MAIN
+    UI --> CONSENT[Consent confirmation]
+    CONSENT --> PRE
+    MAIN -->|native Save dialog| EXPORT[User-selected Markdown file]
+  end
+  subgraph CLOUD[Third-party cloud - online mode only]
+    GN[Gnani AI Prisma v3.0 Realtime STT<br/>wss://api.vachana.ai/stt/v3/stream]
+    LLM[Approved LLM notes provider - TBD]
+  end
+  R -->|Online: 16 kHz PCM, 1,024-byte frames every 32 ms, one WSS per source| GN
+  GN -->|Final text per utterance + speech activity| N
+  NOTES -->|Online: finalized text only| LLM
+  LLM -->|Validated structured notes| DB
+```
+
+No raw audio file by default. Only in-memory bounded audio buffers are needed; diagnostic recordings, if ever enabled, require separate explicit consent and local deletion. Offline uses the same local capture/DB/UI, not the cloud branches. No remote backend, user accounts, hosted database or CRM in MVP. “Local” describes storage and local API, not online inference.
+
+## 2. Responsibilities and folder boundaries
+
+| Layer | Owns | Must not own |
+|---|---|---|
+| React renderer(s) | UI, presentation state, transcript rendering, controls, accessible consent dialog | API keys, shell, DB, direct cloud calls, raw audio |
+| Electron preload | Typed allowlisted IPC bridge and event subscriptions | Generic IPC/shell or file access |
+| Electron main | Single instance, process lifecycle, trusted REST/WS, IPC validation, tray, global shortcuts, window placement, save dialog | Audio processing, notes model logic, DB writes |
+| FastAPI local backend | Single authoritative recording state, validation, orchestration, events, session data | Native desktop window management |
+| Capture workers | Mic + loopback streams, sample clocks, bounded queues | Network requests, DB writes, blocking async loop |
+| STT adapters (Gnani online; Whisper offline in Phase 2) | Provider protocol, frame pacing, reconnect/rotation, timestamp derivation, normalized activity/interim/final results with declared capabilities | UI-specific behavior, session state ownership |
+| Repository layer | Transactions, migrations, FTS index, safe deletion | Provider credentials, raw audio capture |
+| Notes service | Structured outputs, evidence, retries, local/cloud routing | External side effects, CRM calls, invented facts |
+
+## 3. Process lifecycle and trust boundaries
+
+Electron starts only one backend child; use a Windows-compatible spawn with explicit executable/args, no shell. Choose an ephemeral port by binding in backend (not guessing a free port), report a ready message to main through controlled stdout/pipe. Main generates a random per-launch bearer token (at least 256 bits), passes it privately to child, never renderer. Bind 127.0.0.1, single Uvicorn worker, authenticate all endpoints including WS upgrade; reject unexpected origins/hosts, no permissive CORS. Renderer has no direct access to backend token or cloud key; Electron main makes authenticated requests and fans out typed events. Local token protects against incidental loopback callers, not an attacker with same-user memory access. Use dedicated main/preload code, context isolation, sandbox, nodeIntegration false, CSP, packaged local content, validate IPC sender and args.
+
+Main waits for health/contract version, then enables controls. If child crashes, show backend disconnected, stop recording indicator only when capture known stopped (or clearly say unknown/error), recover persisted segments on restart; no automatic recording restart. Main quit requests bounded shutdown and kills orphan child if necessary; Windows child/job cleanup needs verification. Prevent multiple app instances and multiple active sessions. During recording dashboard close hides; explicit Quit asks stop/save or cancel.
+
+## 4. State machine (backend authority)
+
+```mermaid
+stateDiagram-v2
+  [*] --> idle
+  idle --> starting: confirmed consent + start
+  starting --> recording: both sources + adapter ready
+  starting --> error: setup failed / release resources
+  recording --> pausing: pause
+  pausing --> paused: capture halted + queued audio drained
+  paused --> starting: resume same session
+  recording --> stopping: stop
+  paused --> stopping: stop
+  starting --> stopping: cancel active start/resume
+  pausing --> stopping: stop request serialized
+  recording --> error: capture/provider failure + cleanup
+  pausing --> error: failure
+  paused --> error: failure
+  stopping --> idle: transcript persisted; notes queued
+  stopping --> error: cleanup/storage failure
+  error --> idle: acknowledge after cleanup
+```
+
+Only backend controls transitions. UI consent modal is separate, no capture while pending. Each session has independent durable status `recording`, `paused`, `processing`, `completed`, `partial`, `failed`; notes status `pending`, `generating`, `ready`, `failed`, `unavailable`. `idle` after stop means capture is available; a prior notes job may still run, with a separate session indicator. Limit notes workers to one; deletion disabled while processing or cancel job safely then delete. Never treat notes failure as lost transcript. Error cleanup preserves committed segments, marks interrupted session partial (or failed if none), and requires explicit new start. Serialize requests via lock; use request IDs and state checks. See API_CONTRACT.
+
+## 5. Capture → caption sequence
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant E as Electron main/UI
+  participant B as Python orchestrator
+  participant A as Two audio workers
+  participant S as STT adapter
+  participant D as SQLite
+  U->>E: Start (hotkey / tray / dashboard)
+  E->>U: Consent and selected mode/devices
+  U->>E: Confirm
+  E->>B: Start with consent receipt
+  B->>B: Validate readiness, create session
+  B->>S: Open source streams
+  B->>A: Open mic + loopback
+  B-->>E: recording state / visible indicator
+  loop During recording
+    A->>S: Normalized PCM frames per source (paced 32 ms, silence-padded)
+    S-->>B: Speech activity (speech_start / processing)
+    S-->>B: Final result per utterance (Gnani has no interim text)
+    opt Final
+      B->>D: Commit idempotent segment + search data
+    end
+    B-->>E: Canonical transcript event
+  end
+  U->>E: Stop
+  E->>B: Stop request
+  B->>A: Halt capture immediately
+  B->>S: Drain / finalize with deadline
+  S-->>B: Remaining final text
+  B->>D: Persist session, queue notes job
+  B-->>E: Idle + session processing
+  B->>D: Save notes or failure state
+  B-->>E: Session updated
+```
+
+## 6. Timing, concurrency and recovery
+
+Capture workers never await network/DB. Bounded per-source FIFO queues; convert native PCM to normalized 16 kHz mono signed 16-bit little-endian for online; use continuous resampler state, not isolated chunks. Gnani requires exactly 1,024-byte frames at real-time cadence, so a paced sender emits one frame every 32 ms and inserts silence when the device delivers nothing (WASAPI loopback is silent when nothing plays). Attach stream epoch, frame/sample count and monotonic session clock.
+
+Gnani returns no word or offset timestamps, only the utterance's `audio_duration_ms`. Vinxa derives utterance timestamps from the number of audio bytes it has sent on the connection when the end-of-speech (`processing`) message arrives, minus the configured VAD silence, then subtracts the duration for the start. Each connection's first-frame time is mapped to elapsed session ms including pause gaps; keep `active_duration_ms` separate. Timestamps are utterance-level and approximate (target error ≤1 s); never claim word alignment across streams. Final segments have stable IDs (Gnani `segment_id` is the dedupe key), order by start time, persist before the final event.
+
+Gnani sessions end after 15 minutes, so each source connection is rotated at 14 minutes: a new connection is opened and confirmed first, audio switches over at a frame boundary, and the old one is flushed with `commit`. Network failures get three reconnect attempts with a recorded gap; then both sources stop and the session is saved as partial. Bounded history and event queue, reconnect via authoritative snapshot and persisted finals. Do not try to replay unbounded audio on reconnect. Explicitly report lost intervals, stop both streams on fatal error. Stop has timeouts; no indefinite wait on cloud.
+
+## 7. Storage, failure and risk
+
+SQLite under private app data dir; one writer with short transactions, migration versions, foreign keys, FTS index synchronized transactionally. Persist finals incrementally for crash recovery. Active session rows on startup become partial/failed, notes jobs pending become failed/retryable. No hidden backups or autosync. Deletion clears related rows, FTS, temp and caches; best-effort secure SQLite cleanup with verification and external copy limits. See BACKEND and PRIVACY.
+
+Known provider limitations (Gnani Realtime, checked 2026-12-04): no interim text (captions appear when each utterance ends; the overlay shows a live "Speaking…" cue meanwhile); no diarization (labels are You for the microphone and Remote for system audio; several remote voices share Remote); no word timestamps; mono only; 15-minute sessions; 1 request/s and 20 concurrent WebSockets per key on Free/Pay-as-you-go plans. Two connections per session fit these limits. Billing is per hour of audio per connection.
+
+Risk mitigations: verify the sponsored key's STT scope, Prisma v3.0 access and credit balance before the demo; Gnani does not support multichannel Realtime audio, so two mono connections are the only source-preserving design. Headphones reduce echo; endpoint changes halt safely; full-screen/secure desktop may cover overlay; target ordinary windows only. Model failure preserves transcript; long notes input bounded and evidence validated. Phase 2 local CPU load may cause lag: benchmark, cap queues, show backlog; do not promise word-by-word streaming. Packaging failure: provide verified source run instructions before attempting installer. Research sources are in CONTEXT; actual implementation and version decisions must be reflected here as they change.

@@ -1,0 +1,338 @@
+"""SQLite repository: sessions, segments, notes, settings and the FTS5 search index.
+
+All SQL is parameterized. User search text is tokenized and quoted so FTS operators are never
+interpreted. A single connection is shared behind a lock (one writer, short transactions).
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..models import Notes, Segment, Session
+
+SNIPPET_START = "\u0002"
+SNIPPET_END = "\u0003"
+MAX_QUERY_CHARS = 200
+MAX_QUERY_TOKENS = 12
+
+MIGRATIONS: list[str] = [
+    # v1
+    """
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        language TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        ended_at TEXT,
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        active_duration_ms INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        notes_status TEXT NOT NULL,
+        notes_error TEXT,
+        partial_reason TEXT,
+        consent_version TEXT NOT NULL,
+        consent_at TEXT NOT NULL,
+        mic_device_id TEXT NOT NULL,
+        mic_name TEXT NOT NULL,
+        system_device_id TEXT NOT NULL,
+        system_name TEXT NOT NULL,
+        stt_provider TEXT NOT NULL,
+        notes_provider TEXT
+    );
+    CREATE TABLE segments (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        source TEXT NOT NULL,
+        speaker TEXT NOT NULL,
+        stream_epoch INTEGER NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        confidence REAL,
+        language_detected TEXT,
+        result_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(session_id, result_key)
+    );
+    CREATE INDEX idx_segments_session_time ON segments(session_id, start_ms, id);
+    CREATE TABLE notes (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        schema_version INTEGER NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        generated_at TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        decisions_json TEXT NOT NULL,
+        action_items_json TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE VIRTUAL TABLE session_search USING fts5(
+        session_id UNINDEXED, title, transcript, notes, tokenize = 'unicode61 remove_diacritics 2'
+    );
+    """,
+]
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def build_fts_query(raw: str) -> str | None:
+    """Convert free text to a safe FTS5 query: quoted literal tokens, prefix-matched, AND-ed."""
+    tokens = re.findall(r"\w+", raw[:MAX_QUERY_CHARS], flags=re.UNICODE)[:MAX_QUERY_TOKENS]
+    if not tokens:
+        return None
+    return " ".join('"' + t.replace('"', '""') + '"*' for t in tokens)
+
+
+class Repository:
+    def __init__(self, db_path: Path) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = db_path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA secure_delete = ON")
+        self._conn.execute("PRAGMA journal_mode = DELETE")
+        self._migrate()
+
+    # ---- infrastructure ----
+    def _migrate(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+            )
+            done = {r[0] for r in self._conn.execute("SELECT version FROM schema_migrations")}
+            for version, script in enumerate(MIGRATIONS, start=1):
+                if version in done:
+                    continue
+                self._conn.execute("BEGIN")
+                try:
+                    for statement in [s for s in script.split(";") if s.strip()]:
+                        self._conn.execute(statement)
+                    self._conn.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", (version, utc_now())
+                    )
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
+            # Remove deleted index content from FTS b-trees immediately (SQLite >= 3.42).
+            try:
+                self._conn.execute("INSERT INTO session_search(session_search, rank) VALUES ('secure-delete', 1)")
+            except sqlite3.OperationalError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _tx(self, statements: Iterable[tuple[str, tuple[Any, ...]]]) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for sql, params in statements:
+                    self._conn.execute(sql, params)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    # ---- sessions ----
+    def create_session(self, *, title: str, mode: str, language: str, consent_version: str, consent_at: str,
+                       mic_device_id: str, mic_name: str, system_device_id: str, system_name: str,
+                       stt_provider: str, notes_provider: str | None) -> str:
+        session_id = str(uuid.uuid4())
+        self._tx([(
+            """INSERT INTO sessions (id, title, mode, language, created_at, status, notes_status,
+                   consent_version, consent_at, mic_device_id, mic_name, system_device_id, system_name,
+                   stt_provider, notes_provider)
+               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, title, mode, language, utc_now(), consent_version, consent_at, mic_device_id,
+             mic_name, system_device_id, system_name, stt_provider, notes_provider),
+        )])
+        return session_id
+
+    _UPDATABLE = {"title", "ended_at", "elapsed_ms", "active_duration_ms", "status", "notes_status",
+                  "notes_error", "partial_reason", "notes_provider"}
+
+    def update_session(self, session_id: str, **fields: Any) -> None:
+        unknown = set(fields) - self._UPDATABLE
+        if unknown:
+            raise ValueError(f"not updatable: {sorted(unknown)}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self._tx([(f"UPDATE sessions SET {assignments} WHERE id = ?", (*fields.values(), session_id))])
+
+    def _row_to_session(self, row: sqlite3.Row) -> Session:
+        return Session(
+            id=row["id"], title=row["title"], mode=row["mode"], language=row["language"],
+            created_at=row["created_at"], ended_at=row["ended_at"], elapsed_ms=row["elapsed_ms"],
+            active_duration_ms=row["active_duration_ms"], status=row["status"],
+            notes_status=row["notes_status"], notes_error=row["notes_error"],
+            partial_reason=row["partial_reason"], mic_name=row["mic_name"], system_name=row["system_name"],
+            stt_provider=row["stt_provider"], notes_provider=row["notes_provider"],
+            segment_count=row["segment_count"],
+        )
+
+    _SESSION_SELECT = """SELECT s.*, (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count
+                         FROM sessions s"""
+
+    def get_session(self, session_id: str) -> Session | None:
+        with self._lock:
+            row = self._conn.execute(f"{self._SESSION_SELECT} WHERE s.id = ?", (session_id,)).fetchone()
+        return self._row_to_session(row) if row else None
+
+    def list_sessions(self, q: str | None, limit: int, offset: int) -> tuple[list[tuple[Session, str | None]], int]:
+        saved = "s.status NOT IN ('recording', 'paused')"
+        with self._lock:
+            fts = build_fts_query(q) if q else None
+            if q and fts is None:
+                return [], 0
+            if fts is None:
+                total = self._conn.execute(f"SELECT COUNT(*) FROM sessions s WHERE {saved}").fetchone()[0]
+                rows = self._conn.execute(
+                    f"{self._SESSION_SELECT} WHERE {saved} ORDER BY s.created_at DESC LIMIT ? OFFSET ?",
+                    (limit, offset),
+                ).fetchall()
+                return [(self._row_to_session(r), None) for r in rows], total
+            total = self._conn.execute(
+                f"""SELECT COUNT(*) FROM session_search f JOIN sessions s ON s.id = f.session_id
+                    WHERE session_search MATCH ? AND {saved}""", (fts,)
+            ).fetchone()[0]
+            rows = self._conn.execute(
+                f"""SELECT s.*, (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count,
+                           snippet(session_search, -1, ?, ?, '…', 14) AS snip
+                    FROM session_search f JOIN sessions s ON s.id = f.session_id
+                    WHERE session_search MATCH ? AND {saved}
+                    ORDER BY bm25(session_search, 0.0, 5.0, 1.0, 2.0), s.created_at DESC
+                    LIMIT ? OFFSET ?""",
+                (SNIPPET_START, SNIPPET_END, fts, limit, offset),
+            ).fetchall()
+        return [(self._row_to_session(r), r["snip"]) for r in rows], total
+
+    def sessions_with_status(self, statuses: tuple[str, ...]) -> list[Session]:
+        marks = ",".join("?" * len(statuses))
+        with self._lock:
+            rows = self._conn.execute(f"{self._SESSION_SELECT} WHERE s.status IN ({marks})", statuses).fetchall()
+        return [self._row_to_session(r) for r in rows]
+
+    def sessions_with_notes_status(self, statuses: tuple[str, ...]) -> list[Session]:
+        marks = ",".join("?" * len(statuses))
+        with self._lock:
+            rows = self._conn.execute(
+                f"{self._SESSION_SELECT} WHERE s.notes_status IN ({marks})", statuses
+            ).fetchall()
+        return [self._row_to_session(r) for r in rows]
+
+    # ---- segments ----
+    def insert_segment(self, segment: Segment, result_key: str) -> bool:
+        """Idempotent insert. Returns False when the same provider result was already stored."""
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT OR IGNORE INTO segments (id, session_id, source, speaker, stream_epoch, start_ms,
+                       end_ms, text, confidence, language_detected, result_key, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (segment.id, segment.session_id, segment.source, segment.speaker, segment.stream_epoch,
+                 segment.start_ms, segment.end_ms, segment.text, segment.confidence, segment.language_detected,
+                 result_key, utc_now()),
+            )
+            return cur.rowcount == 1
+
+    def list_segments(self, session_id: str, limit: int | None = None, offset: int = 0) -> tuple[list[Segment], int]:
+        with self._lock:
+            total = self._conn.execute("SELECT COUNT(*) FROM segments WHERE session_id = ?", (session_id,)).fetchone()[0]
+            sql = "SELECT * FROM segments WHERE session_id = ? ORDER BY start_ms, id"
+            params: tuple[Any, ...] = (session_id,)
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                params = (session_id, limit, offset)
+            rows = self._conn.execute(sql, params).fetchall()
+        return [Segment(id=r["id"], session_id=r["session_id"], source=r["source"], speaker=r["speaker"],
+                        stream_epoch=r["stream_epoch"], start_ms=r["start_ms"], end_ms=r["end_ms"],
+                        text=r["text"], confidence=r["confidence"],
+                        language_detected=r["language_detected"]) for r in rows], total
+
+    # ---- notes ----
+    def save_notes(self, session_id: str, notes: Notes) -> None:
+        dump = lambda items: json.dumps([i.model_dump() for i in items], ensure_ascii=False)  # noqa: E731
+        self._tx([(
+            """INSERT INTO notes (session_id, schema_version, provider, model, generated_at, summary_json,
+                   decisions_json, action_items_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET schema_version = excluded.schema_version,
+                   provider = excluded.provider, model = excluded.model, generated_at = excluded.generated_at,
+                   summary_json = excluded.summary_json, decisions_json = excluded.decisions_json,
+                   action_items_json = excluded.action_items_json""",
+            (session_id, notes.schema_version, notes.provider, notes.model, notes.generated_at,
+             dump(notes.summary), dump(notes.decisions), dump(notes.action_items)),
+        )])
+
+    def get_notes(self, session_id: str) -> Notes | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM notes WHERE session_id = ?", (session_id,)).fetchone()
+        if not r:
+            return None
+        return Notes(schema_version=r["schema_version"], provider=r["provider"], model=r["model"],
+                     generated_at=r["generated_at"], summary=json.loads(r["summary_json"]),
+                     decisions=json.loads(r["decisions_json"]), action_items=json.loads(r["action_items_json"]))
+
+    # ---- search index ----
+    def rebuild_search(self, session_id: str) -> None:
+        session = self.get_session(session_id)
+        if session is None:
+            return
+        segments, _ = self.list_segments(session_id)
+        transcript = "\n".join(f"{s.speaker}: {s.text}" for s in segments)
+        notes = self.get_notes(session_id)
+        notes_text = ""
+        if notes:
+            parts = [s.text for s in notes.summary] + [d.text for d in notes.decisions]
+            parts += [" ".join(filter(None, [a.task, a.owner, a.due_date_text])) for a in notes.action_items]
+            notes_text = "\n".join(parts)
+        self._tx([
+            ("DELETE FROM session_search WHERE session_id = ?", (session_id,)),
+            ("INSERT INTO session_search (session_id, title, transcript, notes) VALUES (?, ?, ?, ?)",
+             (session_id, session.title, transcript, notes_text)),
+        ])
+
+    # ---- deletion ----
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if not exists:
+                return False
+            self._tx([
+                ("DELETE FROM session_search WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM notes WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM segments WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM sessions WHERE id = ?", (session_id,)),
+            ])
+            # Merge FTS segments so no stale index pages keep deleted tokens, then release free pages.
+            self._conn.execute("INSERT INTO session_search(session_search) VALUES ('optimize')")
+            self._conn.execute("VACUUM")
+            return True
+
+    def raw_contains(self, needle: str) -> bool:
+        """Test helper: scan the database file bytes for a string (used by deletion tests)."""
+        with self._lock:
+            data = self.path.read_bytes()
+        return needle.encode("utf-8") in data
+
+    # ---- settings ----
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+        return {r["key"]: json.loads(r["value"]) for r in rows}
+
+    def set_settings(self, values: dict[str, Any]) -> None:
+        self._tx([("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                   (k, json.dumps(v))) for k, v in values.items()])

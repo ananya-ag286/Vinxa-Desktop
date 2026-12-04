@@ -1,0 +1,374 @@
+"""FastAPI app factory, local auth and the process entrypoint used by Electron main.
+
+Startup protocol (Electron main <-> backend child):
+  1. Electron spawns `python -m app.main --data-dir <dir> [--dev]` with piped stdio, no shell.
+  2. Electron writes the per-launch bearer token as the first stdin line. It never reaches the renderer.
+  3. Backend binds 127.0.0.1 on an OS-assigned port and prints `VINXA_READY {"port": N}` on stdout.
+  4. When stdin closes (Electron exited or crashed), the backend stops recording and exits.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import json
+import logging
+import logging.handlers
+import socket
+import sys
+import threading
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Body, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+
+from . import CONTRACT_VERSION
+from .audio.capture import DeviceProvider, WasapiDeviceProvider, WavReplayDeviceProvider
+from .config import Config, load_config
+from .errors import ApiError, not_found
+from .events import EventHub
+from .models import (ConsentRequest, EmptyBody, RenameRequest, SessionCommand, SettingsPatch, StartRequest)
+from .notes.generator import NotesProvider, OpenAICompatibleProvider
+from .notes.service import NotesService
+from .recording.orchestrator import NOTICE_VERSION, Orchestrator
+from .services.export import suggested_filename, to_markdown
+from .storage.repository import Repository
+from .transcription.base import SttProvider
+from .transcription.gnani import LANGUAGES, GnaniProvider
+
+log = logging.getLogger("vinxa")
+
+DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "en", "default_mode": "online"}
+
+
+class LocalAuthMiddleware:
+    """Bearer token on every HTTP request and WebSocket upgrade; loopback Host only; no browser Origin."""
+
+    def __init__(self, app, token: str, allowed_hosts: set[str]) -> None:
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+        self.allowed_hosts = allowed_hosts
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        headers = dict(scope.get("headers") or [])
+        host = headers.get(b"host", b"").decode("latin-1").rsplit(":", 1)[0].strip("[]")
+        ok = (host in self.allowed_hosts and b"origin" not in headers
+              and hmac.compare_digest(headers.get(b"authorization", b""), self.expected))
+        if ok:
+            return await self.app(scope, receive, send)
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = json.dumps({"error": {"code": "LOCAL_AUTH_FAILED", "message": "Unauthorized.", "retryable": False,
+                                     "request_id": None}}).encode()
+        await send({"type": "http.response.start", "status": 401,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvider | None, NotesProvider | None]:
+    if dev and config.replay_enabled:
+        assert config.dev_replay_mic and config.dev_replay_system
+        devices: DeviceProvider = WavReplayDeviceProvider(config.dev_replay_mic, config.dev_replay_system)
+    else:
+        devices = WasapiDeviceProvider()
+    stt = GnaniProvider(config.gnani_api_key, config.gnani_model) if config.gnani_api_key else None
+    notes = (OpenAICompatibleProvider(config.notes_base_url, config.notes_api_key, config.notes_model,
+                                      config.notes_provider_name, config.notes_response_format)
+             if config.notes_ready and config.notes_api_key and config.notes_model else None)
+    return devices, stt, notes
+
+
+def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | None,
+               notes_provider: NotesProvider | None, token: str,
+               allowed_hosts: set[str] | None = None) -> FastAPI:
+    hub = EventHub()
+    notes = NotesService(repo, hub, notes_provider)
+    orch = Orchestrator(repo, hub, devices, stt, on_session_saved=notes.enqueue,
+                        notes_provider_name=notes_provider.name if notes_provider else None)
+
+    def recover() -> None:
+        for s in repo.sessions_with_status(("recording", "paused")):
+            _, count = repo.list_segments(s.id)
+            repo.update_session(s.id, status="partial" if count else "failed",
+                                partial_reason="The app closed unexpectedly while recording." if count else None,
+                                notes_status="failed" if count else "unavailable",
+                                notes_error="Notes were not generated. Retry to generate them." if count else
+                                "No speech was transcribed.")
+            repo.rebuild_search(s.id)
+        for s in repo.sessions_with_notes_status(("pending", "generating")):
+            repo.update_session(s.id, status="completed" if s.status == "processing" else s.status,
+                                notes_status="failed", notes_error="Notes generation was interrupted. Try again.")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        recover()
+        notes.start()
+        yield
+        await orch.shutdown()
+        await notes.stop()
+
+    app = FastAPI(title="Vinxa Desktop local API", version=str(CONTRACT_VERSION), lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.orch, app.state.notes, app.state.repo, app.state.hub = orch, notes, repo, hub
+    app.add_middleware(LocalAuthMiddleware, token=token, allowed_hosts=allowed_hosts or {"127.0.0.1", "localhost"})
+
+    @app.exception_handler(ApiError)
+    async def api_error(_req: Request, exc: ApiError):
+        return JSONResponse(status_code=exc.status, content={"error": exc.detail()})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_req: Request, exc: RequestValidationError):
+        fields = sorted({".".join(str(p) for p in e.get("loc", [])[1:]) for e in exc.errors()})
+        message = "Invalid request" + (f": {', '.join(f for f in fields if f)}" if fields else ".")
+        return JSONResponse(status_code=422, content={"error": {"code": "INVALID_REQUEST", "message": message[:200],
+                                                                "retryable": False, "request_id": None}})
+
+    @app.exception_handler(Exception)
+    async def unexpected(_req: Request, exc: Exception):
+        log.error("unhandled error: %s", type(exc).__name__)
+        return JSONResponse(status_code=500, content={"error": {"code": "INTERNAL_ERROR", "message": "Something went wrong.",
+                                                                "retryable": True, "request_id": None}})
+
+    api = "/api/v1"
+
+    @app.get(f"{api}/health")
+    async def health():
+        return {"status": "ok", "contract_version": CONTRACT_VERSION, "backend_instance_id": hub.instance_id}
+
+    @app.get(f"{api}/readiness")
+    async def readiness():
+        issues = []
+        if stt is None:
+            issues.append({"code": "PROVIDER_NOT_CONFIGURED",
+                           "message": "Online transcription is not configured. Add GNANI_API_KEY to .env."})
+        if notes_provider is None:
+            issues.append({"code": "NOTES_PROVIDER_NOT_CONFIGURED",
+                           "message": "Meeting notes are not configured. Add NOTES_API_KEY and NOTES_MODEL to .env."})
+        caps = stt.capabilities if stt else None
+        return {"online_ready": stt is not None, "offline_ready": False, "notes_ready": notes_provider is not None,
+                "stt_provider": stt.name if stt else None, "stt_model": stt.model if stt else None,
+                "languages": list(LANGUAGES),
+                "capabilities": {"interim_results": bool(caps and caps.interim_results),
+                                 "diarization": bool(caps and caps.diarization),
+                                 "word_timestamps": bool(caps and caps.word_timestamps)},
+                "notes_provider": notes_provider.name if notes_provider else None,
+                "notice_version": NOTICE_VERSION, "replay_mode": devices.is_replay, "issues": issues}
+
+    @app.get(f"{api}/devices")
+    async def list_devices():
+        try:
+            found = await asyncio.to_thread(devices.list_devices)
+        except Exception:
+            raise ApiError(503, "DEVICE_UNAVAILABLE", "Audio devices could not be listed.", True) from None
+        return {"devices": [d.model_dump() for d in found]}
+
+    @app.get(f"{api}/settings")
+    async def get_settings():
+        return {**DEFAULT_SETTINGS, **repo.get_settings()}
+
+    @app.patch(f"{api}/settings")
+    async def patch_settings(body: SettingsPatch):
+        if orch.state not in ("idle", "error"):
+            raise ApiError(409, "RECORDING_ACTIVE", "Settings cannot change while recording.")
+        repo.set_settings(body.model_dump(exclude_unset=True))
+        return {**DEFAULT_SETTINGS, **repo.get_settings()}
+
+    @app.post(f"{api}/consent", status_code=201)
+    async def consent(body: ConsentRequest):
+        receipt = orch.create_consent(body)
+        return {"receipt_id": receipt.id, "expires_at": orch.receipt_expiry_iso(receipt)}
+
+    @app.get(f"{api}/recording")
+    async def recording():
+        return orch.snapshot().model_dump()
+
+    @app.post(f"{api}/recording/start")
+    async def start(body: StartRequest):
+        session_id = await orch.start(body)
+        return {"session_id": session_id, "state": orch.state}
+
+    @app.post(f"{api}/recording/pause")
+    async def pause(body: SessionCommand):
+        await orch.pause(body.session_id)
+        return {"session_id": body.session_id, "state": orch.state}
+
+    @app.post(f"{api}/recording/resume")
+    async def resume(body: SessionCommand):
+        await orch.resume(body.session_id)
+        return {"session_id": body.session_id, "state": orch.state}
+
+    @app.post(f"{api}/recording/stop")
+    async def stop(body: SessionCommand):
+        await orch.stop(body.session_id)
+        return {"session_id": body.session_id, "state": orch.state}
+
+    @app.post(f"{api}/recording/acknowledge-error")
+    async def acknowledge(_body: EmptyBody = Body(default_factory=EmptyBody)):
+        await orch.acknowledge_error()
+        return orch.snapshot().model_dump()
+
+    @app.get(f"{api}/sessions")
+    async def sessions(q: str | None = Query(default=None, max_length=200), limit: int = Query(30, ge=1, le=100),
+                       offset: int = Query(0, ge=0)):
+        items, total = repo.list_sessions(q.strip() if q else None, limit, offset)
+        return {"items": [{"session": s.model_dump(), "snippet": snip} for s, snip in items],
+                "total": total, "limit": limit, "offset": offset}
+
+    def _session_or_404(session_id: str):
+        s = repo.get_session(session_id)
+        if s is None:
+            raise not_found()
+        return s
+
+    @app.get(f"{api}/sessions/{{session_id}}")
+    async def session_detail(session_id: str):
+        s = _session_or_404(session_id)
+        notes_obj = repo.get_notes(session_id)
+        return {"session": s.model_dump(), "notes": notes_obj.model_dump() if notes_obj else None}
+
+    @app.get(f"{api}/sessions/{{session_id}}/segments")
+    async def session_segments(session_id: str, limit: int = Query(500, ge=1, le=2000), offset: int = Query(0, ge=0)):
+        _session_or_404(session_id)
+        items, total = repo.list_segments(session_id, limit, offset)
+        return {"items": [i.model_dump() for i in items], "total": total, "limit": limit, "offset": offset}
+
+    def _require_saved(session_id: str):
+        s = _session_or_404(session_id)
+        if orch.active is not None and orch.active.id == session_id:
+            raise ApiError(409, "RECORDING_ACTIVE", "Stop the recording first.")
+        return s
+
+    @app.patch(f"{api}/sessions/{{session_id}}")
+    async def rename(session_id: str, body: RenameRequest):
+        _require_saved(session_id)
+        title = " ".join(body.title.split())
+        if not title:
+            raise ApiError(422, "INVALID_REQUEST", "Title cannot be empty.")
+        repo.update_session(session_id, title=title)
+        repo.rebuild_search(session_id)
+        s = repo.get_session(session_id)
+        assert s is not None
+        hub.emit("session.updated", session_id, {"session": s.model_dump()})
+        return s.model_dump()
+
+    @app.post(f"{api}/sessions/{{session_id}}/notes/retry", status_code=202)
+    async def retry_notes(session_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
+        s = _require_saved(session_id)
+        if session_id in notes.busy or s.notes_status in ("pending", "generating"):
+            raise ApiError(409, "NOTES_BUSY", "Notes are already being generated.")
+        if s.notes_status not in ("failed", "unavailable"):
+            raise ApiError(409, "INVALID_STATE", "Notes are already available.")
+        notes.enqueue(session_id)
+        return {"session_id": session_id, "notes_status": "pending"}
+
+    @app.get(f"{api}/sessions/{{session_id}}/export")
+    async def export(session_id: str, format: str = Query("markdown", pattern="^markdown$")):
+        s = _require_saved(session_id)
+        segs, _ = repo.list_segments(session_id)
+        body = to_markdown(s, repo.get_notes(session_id), segs)
+        return PlainTextResponse(body, media_type="text/markdown; charset=utf-8",
+                                 headers={"X-Suggested-Filename": suggested_filename(s).encode("ascii", "ignore").decode()})
+
+    @app.delete(f"{api}/sessions/{{session_id}}", status_code=204)
+    async def delete(session_id: str):
+        _require_saved(session_id)
+        if session_id in notes.busy:
+            raise ApiError(409, "NOTES_BUSY", "Wait for notes to finish before deleting this session.")
+        await asyncio.to_thread(repo.delete_session, session_id)
+        hub.emit("session.deleted", session_id, {"id": session_id})
+        return Response(status_code=204)
+
+    @app.websocket(f"{api}/events")
+    async def events(ws: WebSocket):
+        await ws.accept()
+        q = hub.subscribe()
+        try:
+            await ws.send_json(hub.envelope("snapshot", orch.active.id if orch.active else None,
+                                            orch.snapshot().model_dump()))
+            while True:
+                event = await q.get()
+                if event is None:
+                    await ws.close(code=1013)
+                    return
+                await ws.send_json(event)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            hub.unsubscribe(q)
+
+    return app
+
+
+# --------------------------------------------------------------------------- entrypoint
+
+def _setup_logging(config: Config) -> None:
+    root = logging.getLogger("vinxa")
+    root.setLevel(config.log_level if config.log_level in ("DEBUG", "INFO", "WARNING", "ERROR") else "INFO")
+    fmt = logging.Formatter('{"t":"%(asctime)s","lvl":"%(levelname)s","log":"%(name)s","msg":"%(message)s"}')
+    stderr = logging.StreamHandler(sys.stderr)
+    stderr.setFormatter(fmt)
+    root.addHandler(stderr)
+    try:
+        log_dir = config.data_dir.parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(log_dir / "backend.log", maxBytes=1_000_000, backupCount=2,
+                                                  encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError:
+        pass
+
+
+def main(argv: list[str] | None = None) -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Vinxa Desktop local backend (started by Electron).")
+    parser.add_argument("--data-dir", default=None)
+    parser.add_argument("--dev", action="store_true", help="development build: allows developer replay sources")
+    args = parser.parse_args(argv)
+
+    token = sys.stdin.readline().strip()
+    if len(token) < 32:
+        print("VINXA_FATAL token missing", flush=True)
+        sys.exit(2)
+    config = load_config(args.data_dir)
+    _setup_logging(config)
+    devices, stt, notes_provider = build_providers(config, args.dev)
+    repo = Repository(config.data_dir / "vinxa.db")
+    app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False, ws_max_size=1 << 20,
+                                           lifespan="on"))
+
+    def watch_parent() -> None:
+        while sys.stdin.readline():
+            pass
+        server.should_exit = True
+
+    threading.Thread(target=watch_parent, name="parent-watch", daemon=True).start()
+
+    original_startup = server.startup
+
+    async def startup(sockets: Any = None) -> None:
+        await original_startup(sockets=sockets)
+        print(f"VINXA_READY {json.dumps({'port': port})}", flush=True)
+
+    server.startup = startup  # type: ignore[method-assign]
+    log.info("backend starting (replay=%s, online_ready=%s, notes_ready=%s)", devices.is_replay, stt is not None,
+             notes_provider is not None)
+    try:
+        server.run(sockets=[sock])
+    finally:
+        repo.close()
+
+
+if __name__ == "__main__":
+    main()

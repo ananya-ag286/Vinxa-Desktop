@@ -1,0 +1,8 @@
+# Runtime dependencies. Verified on Windows 11 x64 with CPython 3.14.0 (2026-12-04).
+fastapi==0.165.1
+uvicorn==0.55.0
+pydantic==2.14.4
+websockets==17.4
+httpx==0.29.0
+numpy==2.5.5
+PyAudioWPatch==0.2.12.9
