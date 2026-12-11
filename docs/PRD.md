@@ -12,6 +12,11 @@ One desktop notetaker across ordinary meeting apps: simultaneously capture micro
 ## Must ship — Phase 1
 All 13 Desktop and common-track requirements: Windows app; simultaneous mic/system capture independent of meeting API; online live STT; floating captions; global controls; local searchable library; speaker labels; automatic grounded notes on stop (unknown owners remain unassigned); Markdown export; consent before any capture; persistent recording indicator; permanent in-app deletion. Languages: English, Hindi and Hinglish. Use Electron/React/TS, Python/FastAPI, WASAPI, Gnani AI Prisma v3.0 Realtime STT (sponsored credits), approved LLM and SQLite. Known provider limits: captions appear per finished phrase (no word-by-word interim text) and speaker labels are You/Remote by audio source (no live diarization). No fake or prerecorded substitute for live product.
 
+## Roadmap after Phase 1 (each step needs explicit approval after manual testing)
+- **Phase 1.1:** the captions shortcut only shows or hides the caption window, a Refresh Devices control (handles unplugged or new devices), and a hardened always-on-top caption overlay.
+- **Phase 1.2:** separate labels for multiple remote participants. This comes after a privacy, cost and consent review, because Gnani's speaker labels need post-meeting processing of recorded audio. Names are used only when explicitly assigned.
+- **Phase 2:** offline transcription with a local multilingual Whisper model.
+
 ## Next / non-goals
 Phase 2 after core: user-selectable offline speech with a local multilingual Whisper model, no cloud fallback; automatic online→offline switching later. Phase 3 only if time: meeting detection, encryption, CRM. Not building macOS, mobile/web variants, accounts, cloud sync, meeting bots, cross-meeting AI, person identification or raw-audio playback in the MVP. PDF export optional if Markdown works. No pre-build product code.
 
