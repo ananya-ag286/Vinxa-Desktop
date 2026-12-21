@@ -29,12 +29,13 @@ from .audio.capture import DeviceProvider, WasapiDeviceProvider, WavReplayDevice
 from .config import Config, load_config
 from .errors import ApiError, not_found
 from .events import EventHub
-from .models import (ConsentRequest, EmptyBody, RenameRequest, SessionCommand, SettingsPatch, StartRequest)
+from .models import (ConsentRequest, EmptyBody, RenameRequest, RestartAudioRequest, SessionCommand, SettingsPatch,
+                     StartRequest)
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
 from .recording.orchestrator import NOTICE_VERSION, Orchestrator
 from .services.export import suggested_filename, to_markdown
-from .storage.repository import Repository
+from .storage.repository import Repository, utc_now
 from .transcription.base import SttProvider
 from .transcription.gnani import LANGUAGES, GnaniProvider
 
@@ -168,7 +169,11 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             found = await asyncio.to_thread(devices.list_devices)
         except Exception:
             raise ApiError(503, "DEVICE_UNAVAILABLE", "Audio devices could not be listed.", True) from None
-        return {"devices": [d.model_dump() for d in found]}
+        try:
+            volume = await asyncio.to_thread(devices.output_volume)
+        except Exception:
+            volume = None
+        return {"devices": [d.model_dump() for d in found], "output_volume": volume, "scanned_at": utc_now()}
 
     @app.get(f"{api}/settings")
     async def get_settings():
@@ -208,6 +213,11 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     @app.post(f"{api}/recording/stop")
     async def stop(body: SessionCommand):
         await orch.stop(body.session_id)
+        return {"session_id": body.session_id, "state": orch.state}
+
+    @app.post(f"{api}/recording/restart-audio")
+    async def restart_audio(body: RestartAudioRequest):
+        await orch.restart_audio(body.session_id, body.mic_device_id, body.system_device_id, body.receipt_id)
         return {"session_id": body.session_id, "state": orch.state}
 
     @app.post(f"{api}/recording/acknowledge-error")

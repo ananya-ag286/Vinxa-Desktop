@@ -11,7 +11,7 @@ from typing import Awaitable, Callable, Literal, Protocol
 
 from ..models import Source
 
-Activity = Literal["speaking", "transcribing", "idle"]
+Activity = Literal["speaking", "transcribing", "reconnecting", "idle"]
 
 
 @dataclass(frozen=True)

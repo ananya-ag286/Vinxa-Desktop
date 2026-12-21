@@ -27,7 +27,9 @@ class FakeCapture:
             raise ApiError(503, "DEVICE_UNAVAILABLE", "fake open failure", True)
         self.on_frame = on_frame
         self.alive = True
+        self.provider.dead[self.source] = False
         self.provider.opened.append(self.source)
+        self.provider.open_count += 1
 
     def push(self, seconds: float = 0.1, rms: float = 0.2) -> None:
         if self.alive and self.on_frame:
@@ -50,14 +52,24 @@ class FakeDeviceProvider:
         self.closed: list[str] = []
         self.fail_open: dict[str, bool] = {}
         self.dead: dict[str, bool] = {}
+        self.volume: dict | None = {"volume_percent": 50, "muted": False}
+        self.device_list: list[Device] | None = None  # override to simulate plug/unplug
+        self.open_count = 0
+
+    def output_volume(self) -> dict | None:
+        return self.volume
 
     def list_devices(self) -> list[Device]:
+        if self.device_list is not None:
+            return list(self.device_list)
         return [Device(id="mic:Fake Mic", name="Fake Mic", source="mic", is_default=True, sample_rate=48000, channels=2),
                 Device(id="system:Fake Speakers", name="Fake Speakers", source="system", is_default=True,
                        sample_rate=48000, channels=2)]
 
     def create(self, source: Source, device_id: str) -> FakeCapture:
-        if device_id not in {d.id for d in self.list_devices()}:
+        known = {d.id for d in self.list_devices()} | {"mic:Other Mic", "system:Other Speakers"} \
+            if self.device_list is None else {d.id for d in self.device_list}
+        if device_id not in known:
             raise ApiError(503, "DEVICE_UNAVAILABLE", "unknown fake device", True)
         cap = FakeCapture(self, source)
         self.captures[source] = cap

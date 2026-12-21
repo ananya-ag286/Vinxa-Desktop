@@ -4,6 +4,9 @@
 """
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -29,6 +32,7 @@ class CaptureSource(Protocol):
 class DeviceProvider(Protocol):
     def list_devices(self) -> list[Device]: ...
     def create(self, source: Source, device_id: str) -> CaptureSource: ...
+    def output_volume(self) -> dict | None: ...
     @property
     def is_replay(self) -> bool: ...
 
@@ -53,35 +57,21 @@ class WasapiDeviceProvider:
         return pyaudio
 
     def list_devices(self) -> list[Device]:
-        pyaudio = self._pa()
-        pa = pyaudio.PyAudio()
+        """Fresh scan in a subprocess (PortAudio's in-process list is stale while streams are open)."""
         try:
-            try:
-                wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-            except OSError:
-                return []
-            default_in = wasapi.get("defaultInputDevice", -1)
-            default_out = wasapi.get("defaultOutputDevice", -1)
-            devices: list[Device] = []
-            loopbacks = {d["name"]: d for d in pa.get_loopback_device_info_generator()}
-            for i in range(pa.get_device_count()):
-                d = pa.get_device_info_by_index(i)
-                if d["hostApi"] != wasapi["index"] or d.get("isLoopbackDevice"):
-                    continue
-                if d["maxInputChannels"] > 0:
-                    devices.append(Device(id=f"mic:{d['name']}", name=d["name"], source="mic",
-                                          is_default=i == default_in, sample_rate=int(d["defaultSampleRate"]),
-                                          channels=int(d["maxInputChannels"])))
-                elif d["maxOutputChannels"] > 0:
-                    lb = loopbacks.get(f"{d['name']} [Loopback]")
-                    if lb is None:
-                        continue
-                    devices.append(Device(id=f"system:{d['name']}", name=d["name"], source="system",
-                                          is_default=i == default_out, sample_rate=int(lb["defaultSampleRate"]),
-                                          channels=int(lb["maxInputChannels"])))
-            return devices
-        finally:
-            pa.terminate()
+            out = subprocess.run([sys.executable, "-m", "app.audio.enumerate"], capture_output=True, timeout=15,
+                                 cwd=str(Path(__file__).resolve().parents[2]),
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if out.returncode == 0:
+                return [Device(**d) for d in json.loads(out.stdout or b"[]")]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
+        from .enumerate import enumerate_devices  # fallback: in-process (may be stale during capture)
+        return [Device(**d) for d in enumerate_devices()]
+
+    def output_volume(self) -> dict | None:
+        from .winvol import default_output_volume
+        return default_output_volume()
 
     def create(self, source: Source, device_id: str) -> CaptureSource:
         prefix = f"{source}:"
@@ -183,6 +173,9 @@ class WavReplayDeviceProvider:
                 out.append(Device(id=f"{source}:replay", name=f"Replay file: {path.name}", source=source,  # type: ignore[arg-type]
                                   is_default=True, sample_rate=w.getframerate(), channels=w.getnchannels()))
         return out
+
+    def output_volume(self) -> dict | None:
+        return None  # replay does not use the Windows output
 
     def create(self, source: Source, device_id: str) -> CaptureSource:
         if device_id != f"{source}:replay" or not self.paths[source].is_file():

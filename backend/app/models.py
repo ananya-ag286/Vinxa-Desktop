@@ -147,5 +147,12 @@ class SettingsPatch(Strict):
     default_mode: Literal["online"] | None = None
 
 
+class RestartAudioRequest(Strict):
+    session_id: str = Field(min_length=1, max_length=64)
+    mic_device_id: str | None = Field(default=None, max_length=300)
+    system_device_id: str | None = Field(default=None, max_length=300)
+    receipt_id: str | None = Field(default=None, max_length=64)
+
+
 class RenameRequest(Strict):
     title: str = Field(min_length=1, max_length=120)

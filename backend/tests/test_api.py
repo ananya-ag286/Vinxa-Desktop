@@ -266,13 +266,14 @@ def test_provider_failure_mid_session_saves_partial(harness):
     wait_for(lambda: client.get(f"/api/v1/sessions/{sid}").json()["session"]["notes_status"] == "ready")
 
 
-def test_device_lost_mid_session_detected_by_watchdog(harness):
+def test_device_lost_mid_session_is_recovered_by_watchdog(harness):
     client, devices, stt, notes, repo = harness()
     sid = start(client)
+    opened = devices.open_count
     devices.dead["system"] = True
-    wait_for(lambda: state(client)["state"] == "error", timeout=4)
-    assert state(client)["error"]["code"] == "DEVICE_UNAVAILABLE"
-    assert client.get(f"/api/v1/sessions/{sid}").json()["session"]["status"] == "failed"
+    wait_for(lambda: devices.open_count >= opened + 2, timeout=5)
+    snap = state(client)
+    assert snap["state"] == "recording" and snap["active_session"]["id"] == sid
 
 
 def test_audio_backlog_fails_safely(harness):

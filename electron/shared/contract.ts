@@ -7,7 +7,38 @@ export type Language = "en" | "hi" | "hinglish";
 export type RecordingState = "idle" | "starting" | "recording" | "pausing" | "paused" | "stopping" | "error";
 export type SessionStatus = "recording" | "paused" | "processing" | "completed" | "partial" | "failed";
 export type NotesStatus = "pending" | "generating" | "ready" | "failed" | "unavailable";
-export type Activity = "speaking" | "transcribing" | "idle";
+export type Activity = "speaking" | "transcribing" | "reconnecting" | "idle";
+export type RecoveryStatus = "restarting" | "recovered" | "failed";
+
+export interface OutputVolume {
+  volume_percent: number;
+  muted: boolean;
+}
+
+export interface DeviceList {
+  devices: Device[];
+  output_volume: OutputVolume | null;
+  scanned_at: string;
+}
+
+export interface SourceDiagnostics {
+  frames_per_s: number;
+  peak_dbfs: number | null;
+  last_frame_ms_ago: number;
+  quiet_for_s: number;
+}
+
+export interface AudioDiagnostics {
+  sources: Partial<Record<Source, SourceDiagnostics>>;
+  output_volume: OutputVolume | null;
+  hints: { code: string; message: string }[];
+}
+
+export interface RestartAudioRequest {
+  mic_device_id?: string;
+  system_device_id?: string;
+  consented?: boolean;
+}
 
 export interface Device {
   id: string;
@@ -198,7 +229,7 @@ export const LANGUAGE_LABELS: Record<Language, string> = { en: "English", hi: "H
 export interface VinxaBridge {
   getAppStatus(): Promise<IpcResult<AppStatus>>;
   getReadiness(): Promise<IpcResult<Readiness>>;
-  listDevices(): Promise<IpcResult<{ devices: Device[] }>>;
+  listDevices(): Promise<IpcResult<DeviceList>>;
   getSettings(): Promise<IpcResult<Settings>>;
   updateSettings(patch: Partial<Settings>): Promise<IpcResult<Settings>>;
   getSnapshot(): Promise<IpcResult<Snapshot>>;
@@ -221,6 +252,10 @@ export interface VinxaBridge {
   setOverlayPrefs(prefs: Partial<OverlayPrefs>): Promise<IpcResult<OverlayPrefs>>;
   resetOverlayPosition(): Promise<IpcResult<null>>;
   openDataFolder(): Promise<IpcResult<null>>;
+  /** Reopen capture during a session. Switching devices needs `consented: true` from a fresh consent dialog. */
+  restartAudio(req: RestartAudioRequest): Promise<IpcResult<{ state: RecordingState }>>;
+  /** Close the standalone consent popup (cancel or after a successful start). */
+  closeConsent(): Promise<IpcResult<null>>;
   onPush(listener: (msg: MainPush) => void): () => void;
 }
 
@@ -249,6 +284,8 @@ export const IPC = {
   showDashboard: "vinxa:show-dashboard",
   getOverlayPrefs: "vinxa:get-overlay-prefs",
   setOverlayPrefs: "vinxa:set-overlay-prefs",
+  restartAudio: "vinxa:restart-audio",
+  closeConsent: "vinxa:close-consent",
   resetOverlayPosition: "vinxa:reset-overlay-position",
   openDataFolder: "vinxa:open-data-folder",
   push: "vinxa:push",

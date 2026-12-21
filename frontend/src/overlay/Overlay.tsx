@@ -4,7 +4,24 @@ import { RecordingIndicator } from "../components/status";
 import { cx } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { clock } from "../lib/format";
-import { recentLines } from "../state/live";
+import { captionStatus, recentLines, type CaptionStatus } from "../state/live";
+
+const STATUS_LABEL: Record<CaptionStatus, string> = {
+  listening: "Listening", speaking: "Speaking…", transcribing: "Transcribing…", reconnecting: "Reconnecting…",
+  "restarting-audio": "Restarting audio…", paused: "", starting: "", saving: "", stopped: "Saved", idle: "",
+};
+const EMPTY_TEXT: Record<CaptionStatus, string> = {
+  listening: "Listening… captions appear when each phrase ends.",
+  speaking: "Listening…",
+  transcribing: "Transcribing…",
+  reconnecting: "Connection lost. Reconnecting to the speech service…",
+  "restarting-audio": "Restarting audio devices…",
+  paused: "Paused. Nothing is being captured.",
+  starting: "Starting…",
+  saving: "Saving the transcript…",
+  stopped: "Recording stopped. The session was saved.",
+  idle: "Not recording.",
+};
 import { useLive } from "../state/LiveProvider";
 
 function OverlayButton({ label, onClick, children, disabled }: { label: string; onClick: () => void; children: React.ReactNode; disabled?: boolean }) {
@@ -22,8 +39,9 @@ export function Overlay() {
   const [error, setError] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const lines = recentLines(live.finals, 12);
-  const speaking = (["mic", "system"] as const).filter((s) => live.activity[s] !== "idle");
+  const speaking = (["mic", "system"] as const).filter((s) => live.activity[s] === "speaking" || live.activity[s] === "transcribing");
   const paused = live.state === "paused" || live.state === "pausing";
+  const status = captionStatus(live);
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -40,6 +58,8 @@ export function Overlay() {
         <GripHorizontal size={14} className="text-[#6e6e75]" aria-hidden />
         <RecordingIndicator state={live.state} dark compact />
         <span className="tnum font-mono text-[12px] text-[#a1a1a8]">{clock(live.elapsedMs)}</span>
+        <span className={cx("text-[11.5px]", status === "reconnecting" || status === "restarting-audio" ? "text-[#f2b45a]" : "text-[#8a8a92]")}
+          aria-live="polite">{STATUS_LABEL[status]}</span>
         {live.replay && <span className="text-[11px] text-[#f2b45a]">Replay</span>}
         <div className="ml-auto flex items-center gap-0.5">
           {paused ? (
@@ -59,9 +79,7 @@ export function Overlay() {
         {error ? (
           <p className="text-[13px] text-[#ff8a80]">{error}</p>
         ) : lines.length === 0 && speaking.length === 0 ? (
-          <p className="text-[#8a8a92]" style={{ fontSize: Math.max(14, overlayPrefs.fontSize - 3) }}>
-            {paused ? "Paused. Nothing is being captured." : live.state === "idle" ? "Not recording." : "Listening… captions appear when each phrase ends."}
-          </p>
+          <p className="text-[#8a8a92]" style={{ fontSize: Math.max(14, overlayPrefs.fontSize - 3) }}>{EMPTY_TEXT[status]}</p>
         ) : (
           <div className="space-y-1">
             {lines.map((s, i) => (

@@ -13,7 +13,9 @@ import {
 import { Backend, BackendError } from "./backend";
 import { Prefs } from "./prefs";
 import * as v from "./validate";
-import { APP_ORIGIN, createBadgeWindow, createMainWindow, createOverlayWindow, resetOverlay, type WindowContext } from "./windows";
+import {
+  APP_ORIGIN, createBadgeWindow, createConsentWindow, createMainWindow, createOverlayWindow, resetOverlay, type WindowContext,
+} from "./windows";
 
 const DEV = !app.isPackaged && process.env.VINXA_DEV === "1";
 const RENDERER_URL = DEV ? (process.env.VINXA_RENDERER_URL ?? "http://127.0.0.1:5173/") : `${APP_ORIGIN}/`;
@@ -37,6 +39,11 @@ app.setAppUserModelId("dev.vinxa.desktop");
 let mainWin: BrowserWindow | null = null;
 let overlayWin: BrowserWindow | null = null;
 let badgeWin: BrowserWindow | null = null;
+let consentWin: BrowserWindow | null = null;
+let lastSessionId: string | null = null;
+let overlayHideTimer: NodeJS.Timeout | null = null;
+let activeDevices: { mic: string; system: string } | null = null; // device ids of the running session
+let topmostTimer: NodeJS.Timeout | null = null;
 let tray: Tray | null = null;
 let backend: Backend;
 let prefs: Prefs;
@@ -52,7 +59,7 @@ const activeSessionId = () => snapshot?.active_session?.id ?? null;
 // ------------------------------------------------------------------ push to renderers
 
 function allWindows() {
-  return [mainWin, overlayWin, badgeWin].filter((w): w is BrowserWindow => !!w && !w.isDestroyed());
+  return [mainWin, overlayWin, badgeWin, consentWin].filter((w): w is BrowserWindow => !!w && !w.isDestroyed());
 }
 
 function push(msg: MainPush, targets = allWindows()) {
@@ -95,32 +102,89 @@ function applyEvent(ev: EventEnvelope) {
 
 function onStateChanged() {
   const state = snapshot?.state ?? "idle";
+  const sessionId = snapshot?.active_session?.id ?? null;
+  // Every new recording starts with captions visible, whichever path started it (dashboard, hotkey, tray).
+  if (sessionId && sessionId !== lastSessionId) captionsWanted = true;
+  if (sessionId) lastSessionId = sessionId;
   if (!isActive() && state !== "error") captionsWanted = false;
   syncIndicators();
   updateTray();
 }
 
+const OVERLAY_LINGER_MS = 5000; // after stop, captions stay briefly so the last lines and "Saved" are readable
+
+function showOverlayInactive() {
+  if (!overlayWin || overlayWin.isDestroyed()) return;
+  if (overlayHideTimer) {
+    clearTimeout(overlayHideTimer);
+    overlayHideTimer = null;
+  }
+  if (!overlayWin.isVisible()) overlayWin.showInactive(); // never steals focus from the meeting app
+  overlayWin.setAlwaysOnTop(true, "screen-saver");
+  overlayWin.moveTop();
+}
+
 /** Recording indicator rule: while capture is (or may be) active, either the overlay or the badge is visible. */
 function syncIndicators() {
-  const active = isActive();
+  const active = isActive() || snapshot?.state === "error";
   if (active && captionsWanted) {
-    overlayWin?.showInactive();
+    showOverlayInactive();
     badgeWin?.hide();
   } else if (active) {
     overlayWin?.hide();
-    badgeWin?.showInactive();
+    if (badgeWin && !badgeWin.isVisible()) badgeWin.showInactive();
   } else {
     badgeWin?.hide();
+    if (overlayWin?.isVisible() && !overlayHideTimer) {
+      overlayHideTimer = setTimeout(() => {
+        overlayHideTimer = null;
+        if (!isActive()) overlayWin?.hide();
+      }, OVERLAY_LINGER_MS);
+    }
+  }
+  // Other apps (meeting toolbars, IDE popups) also use topmost windows. While recording, re-assert our
+  // z-order every 1.5 s without activating the window, so captions stay above them.
+  const wantTop = active && (captionsWanted || !!badgeWin?.isVisible());
+  if (wantTop && !topmostTimer) {
+    topmostTimer = setInterval(() => {
+      for (const w of [overlayWin, badgeWin]) {
+        if (w && !w.isDestroyed() && w.isVisible()) {
+          if (!w.isAlwaysOnTop()) w.setAlwaysOnTop(true, "screen-saver");
+          w.moveTop();
+        }
+      }
+    }, 1500);
+  } else if (!wantTop && topmostTimer) {
+    clearInterval(topmostTimer);
+    topmostTimer = null;
   }
 }
 
 // ------------------------------------------------------------------ controller (shared by IPC, tray, hotkeys)
 
-async function requestStartFromAnywhere() {
-  if (isActive()) return;
-  showMain();
-  // Consent dialog lives in the dashboard; capture never starts from a hotkey/tray without it.
-  push({ kind: "open-consent" }, mainWin ? [mainWin] : []);
+/**
+ * Global shortcut / tray start. Opens the compact standalone consent popup only; the dashboard is not
+ * shown, restored or focused (E-01). Capture never starts without the user confirming consent there.
+ */
+function requestStartFromAnywhere() {
+  if (isActive() || backend.status !== "ready") {
+    if (backend.status !== "ready") notifyError(new BackendError({ code: "BACKEND_UNAVAILABLE", message: "Vinxa is still starting.", retryable: true, request_id: null }, 503));
+    return;
+  }
+  if (consentWin && !consentWin.isDestroyed()) {
+    consentWin.show();
+    consentWin.focus();
+    return;
+  }
+  consentWin = createConsentWindow(ctx());
+  consentWin.on("closed", () => {
+    consentWin = null;
+  });
+}
+
+function closeConsent() {
+  if (consentWin && !consentWin.isDestroyed()) consentWin.close();
+  consentWin = null;
 }
 
 async function pauseOrResume() {
@@ -141,16 +205,18 @@ async function stopRecording() {
   return res;
 }
 
+/** Captions shortcut / tray item: shows or hides only the caption window. Never touches the dashboard. */
 function toggleCaptions() {
   if (!overlayWin) return;
   if (overlayWin.isVisible()) {
     overlayWin.hide();
     captionsWanted = false;
   } else {
-    overlayWin.showInactive();
     captionsWanted = true;
+    showOverlayInactive();
   }
   syncIndicators();
+  updateTray();
 }
 
 function notifyError(e: unknown) {
@@ -194,7 +260,8 @@ function updateTray() {
     { label: "Stop and save", enabled: state === "recording" || state === "paused", accelerator: shortcut("stop"), click: () => void stopRecording().catch(notifyError) },
     { type: "separator" },
     { label: overlayWin?.isVisible() ? "Hide captions" : "Show captions", accelerator: shortcut("toggleCaptions"), click: toggleCaptions },
-    { label: "Open Vinxa", click: () => showMain() },
+    { label: "Reset caption position", click: () => resetOverlay(overlayWin, prefs) },
+    { label: "Open Vinxa dashboard", click: () => showMain() },
     { label: "Library", click: () => showMain("library") },
     { label: "Settings", click: () => showMain("settings") },
     { type: "separator" },
@@ -301,16 +368,50 @@ function registerIpc() {
   });
   handle(IPC.confirmConsentAndStart, async (raw) => {
     const req = v.startRequest(raw);
-    // The renderer calls this only from the consent dialog after explicit confirmation. A fresh,
+    // The renderer calls this only from a consent dialog after explicit confirmation. A fresh,
     // single-use receipt bound to the selected devices is created immediately before start.
     const receipt = await backend.request<{ receipt_id: string }>("POST", "/consent", {
       accepted: true, notice_version: "1", mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
     });
     captionsWanted = true;
-    return backend.request("POST", "/recording/start", {
+    const res = await backend.request<{ session_id: string; state: RecordingState }>("POST", "/recording/start", {
       receipt_id: receipt.receipt_id, mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       language: req.language, ...(req.title ? { title: req.title } : {}),
     });
+    lastSessionId = res.session_id;
+    activeDevices = { mic: req.mic_device_id, system: req.system_device_id };
+    showOverlayInactive(); // captions appear as soon as capture is confirmed, whichever window started it
+    syncIndicators();
+    return res;
+  });
+  handle(IPC.closeConsent, () => {
+    closeConsent();
+    return null;
+  });
+  handle(IPC.restartAudio, async (raw) => {
+    const req = v.restartAudio(raw);
+    const id = activeSessionId();
+    if (!id || !snapshot) throw new v.InvalidInput("No active recording.");
+    const mic = req.mic_device_id ?? activeDevices?.mic;
+    const sys = req.system_device_id ?? activeDevices?.system;
+    const switching = !!activeDevices && (mic !== activeDevices.mic || sys !== activeDevices.system);
+    let receipt_id: string | undefined;
+    if (switching) {
+      // Switching changes what is captured, so the renderer must have shown the consent dialog again.
+      if (!req.consented || !mic || !sys) throw new v.InvalidInput("Confirm consent for the new devices first.");
+      const r = await backend.request<{ receipt_id: string }>("POST", "/consent", {
+        accepted: true, notice_version: "1", mode: "online", mic_device_id: mic, system_device_id: sys,
+      });
+      receipt_id = r.receipt_id;
+    }
+    const res = await backend.request<{ state: RecordingState }>("POST", "/recording/restart-audio", {
+      session_id: id, ...(switching ? { mic_device_id: mic, system_device_id: sys, receipt_id } : {}),
+    });
+    if (switching && mic && sys) {
+      activeDevices = { mic, system: sys };
+      void backend.request("PATCH", "/settings", { mic_device_id: mic, system_device_id: sys }).catch(() => undefined);
+    }
+    return res;
   });
   handle(IPC.pause, async () => {
     const id = activeSessionId();
@@ -498,14 +599,11 @@ app.whenReady().then(async () => {
     const { runSmoke } = await import("./smoke");
     const ok = await runSmoke({
       dir: SMOKE_DIR,
+      appRoot: APP_ROOT,
+      userData: app.getPath("userData"),
       backend,
-      windows: () => ({ main: mainWin, overlay: overlayWin, badge: badgeWin }),
-      push,
-      showCaptions: (show) => {
-        if (show) overlayWin?.showInactive(); else overlayWin?.hide();
-        captionsWanted = show;
-        syncIndicators();
-      },
+      windows: () => ({ main: mainWin, overlay: overlayWin, badge: badgeWin, consent: consentWin }),
+      shortcuts: () => shortcutStatus,
       log: (line) => process.stdout.write(`[smoke] ${line}\n`),
     });
     quitting = true;

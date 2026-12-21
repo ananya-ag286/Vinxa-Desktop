@@ -78,14 +78,15 @@ Do not start the Python backend separately; Electron launches it with a private 
 
 ### Using it
 
-1. On **Record**, check the microphone, the computer audio output (the device your meeting app plays through) and the language, then select **Start recording**.
-2. Confirm consent. Captions open at the bottom of the screen; drag them anywhere or resize them. Hiding captions keeps recording, and a small indicator stays visible.
-3. Pause, resume and stop from the caption window, the dashboard, the tray or the shortcuts below. After stopping, the session opens and notes appear a few seconds later.
-4. **Library** searches titles, transcripts, summaries, decisions and action items. Open a session to export Markdown or delete it permanently.
+1. On **Record**, check the microphone, the computer audio output (the device your meeting app plays through) and the language, then select **Start recording**. Use **Refresh devices** after plugging in a headset; Vinxa also rescans every few seconds.
+2. Confirm consent. Or, from any app, press `Ctrl+Alt+R`: a small consent popup opens on its own and the dashboard stays hidden. After you confirm, only the caption window appears. It stays on top of other apps; drag or resize it anywhere and Vinxa remembers where. Hiding captions keeps recording, and a small indicator stays visible.
+3. If a device stops responding or is replaced mid-meeting, Vinxa restarts the audio streams in the same session (a second or two may be missing) and tells you. You can also use **Restart audio** or **Change devices…** on the live card. Changing devices asks for consent again.
+4. Pause, resume and stop from the caption window, the dashboard, the tray or the shortcuts below. After stopping, the session opens and notes appear a few seconds later.
+5. **Library** searches titles, transcripts, summaries, decisions and action items. Open a session to export Markdown or delete it permanently.
 
 | Action | Shortcut (fallback if another app holds it) |
 |---|---|
-| Start recording (opens consent) | `Ctrl+Alt+R` (`Ctrl+Shift+Alt+R`) |
+| Start recording (opens the consent popup only) | `Ctrl+Alt+R` (`Ctrl+Shift+Alt+R`) |
 | Pause / resume | `Ctrl+Alt+P` (`Ctrl+Shift+Alt+P`) |
 | Stop and save | `Ctrl+Alt+S` (`Ctrl+Alt+X`, `Ctrl+Shift+Alt+S`) |
 | Show / hide captions | `Ctrl+Alt+C` (`Ctrl+Shift+Alt+C`) |
@@ -136,8 +137,8 @@ The live smoke run uses a separate profile under `test-results\smoke\profile`, s
 |---|---|
 | Automated routine tests (75 backend + 14 frontend, all passing; 13 more backend tests are opt-in live/hardware) | State machine, consent gating, pause captures nothing, storage, search (incl. Devanagari), deletion down to file bytes, export, notes validation, Gnani protocol against a fake server, overlay and consent UI |
 | Live Gnani tests (synthetic and official sample audio) | Authentication, Prisma v3.0, English/Hindi/Hinglish (exact on samples), two simultaneous streams, ~1 s caption lag, phrase timestamps within 0.2 s, no duplicate captions, reconnect after a dropped connection, Evon notes with correct owners and an unassigned task |
-| Live desktop smoke (real Electron windows, real Gnani, replayed audio) | Consent dialog → recording → overlay captions → pause → hidden-captions indicator → resume → stop → notes → library |
-| **Pending manual tests** | Real microphone + real meeting audio, Meet/Teams/Zoom, global shortcuts in other apps, tray, dragging and resizing the overlay, multi-monitor, 30-minute session |
+| Live desktop smoke (real Electron windows, real Gnani, replayed audio, real Windows keystrokes sent to another focused app) | Shortcut opens the consent popup with the dashboard hidden; Cancel starts nothing; accepting starts recording and shows only the caption window; caption window is visible, topmost and above the focused app without taking focus; position and size remembered; captions shortcut hides and restores it while the indicator stays; device rescan and audio restart mid-session keep the same session; pause, resume and stop by shortcut; notes generated |
+| **Pending manual tests** | Real microphone + real meeting audio, Meet/Teams/Zoom, unplugging a real headset mid-meeting, mouse dragging and resizing, multi-monitor, 30-minute session |
 
 ## Troubleshooting
 
@@ -146,7 +147,7 @@ The live smoke run uses a separate profile under `test-results\smoke\profile`, s
 | "Vinxa’s background service is not running" | Check that `backend\.venv` exists (see Setup). Run `npm run test:backend` to confirm Python works. |
 | "Online transcription is not configured" | Add `GNANI_API_KEY` to `.env` in the repository root and restart Vinxa. |
 | "Gnani rejected the API key" / "no Speech-to-Text access or no credits" | Generate a new key at app.gnani.ai and check its scopes and credit balance. |
-| Remote captions never appear | Pick the output device your meeting app actually plays through. Bluetooth headsets often have two devices (stereo and hands-free); select the one in use. Protected (DRM) audio cannot be captured. |
+| Remote captions never appear, or the Remote meter barely moves | Check the Windows volume first: on some audio drivers (including the Realtek driver Vinxa was developed on), computer audio is captured **after** the volume slider, so at 2% volume Remote speech is about −73 dBFS and cannot be transcribed. 30% gave −33 dBFS. Vinxa shows a warning when the volume is under 10%; open **Audio diagnostics** on the live card for measured levels. Also pick the output device your meeting app actually plays through. Bluetooth headsets often have two devices (stereo and hands-free); select the one in use. Protected (DRM) audio cannot be captured. |
 | Your own voice also appears as Remote | Use headphones; speakers feed your voice back into the computer audio. |
 | A shortcut shows "Unavailable" | Another app holds it. Vinxa tries a fallback; otherwise use the tray menu. |
 | Captions window is off-screen | Settings → Caption window → **Reset to bottom center**. |

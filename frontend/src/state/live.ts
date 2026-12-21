@@ -1,6 +1,8 @@
 // Pure reducer for the live recording view (dashboard + overlay). Applies backend events in order,
 // dedupes finals by segment id, keeps them sorted by start time, and tracks per-source speech activity.
-import type { Activity, EventEnvelope, Interim, RecordingState, Segment, Session, Snapshot, Source } from "../../../electron/shared/contract";
+import type {
+  Activity, AudioDiagnostics, EventEnvelope, Interim, RecordingState, RecoveryStatus, Segment, Session, Snapshot, Source,
+} from "../../../electron/shared/contract";
 
 export interface LiveState {
   instanceId: string | null;
@@ -17,6 +19,8 @@ export interface LiveState {
   activity: Record<Source, Activity>;
   levels: Record<Source, number>;
   appError: string | null;
+  diagnostics: AudioDiagnostics | null;
+  recovery: { status: RecoveryStatus; message: string | null } | null;
 }
 
 export const initialLive: LiveState = {
@@ -34,6 +38,8 @@ export const initialLive: LiveState = {
   activity: { mic: "idle", system: "idle" },
   levels: { mic: 0, system: 0 },
   appError: null,
+  diagnostics: null,
+  recovery: null,
 };
 
 export type LiveAction =
@@ -106,6 +112,8 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
         session: session ?? (state === "idle" ? null : s.session),
         error: (p.error as Snapshot["error"]) ?? null,
         finals: newSession ? [] : s.finals,
+        diagnostics: newSession || state === "idle" ? null : s.diagnostics,
+        recovery: newSession || state === "idle" ? null : s.recovery,
         activity: state === "recording" ? s.activity : IDLE_ACTIVITY,
         levels: state === "recording" ? s.levels : { mic: 0, system: 0 },
         interims: state === "recording" ? s.interims : {},
@@ -137,9 +145,35 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
     }
     case "transcript.clear_interims":
       return { ...base, interims: {}, activity: IDLE_ACTIVITY };
+    case "audio.diagnostics":
+      if (ev.session_id !== s.session?.id) return base;
+      return { ...base, diagnostics: ev.payload as unknown as AudioDiagnostics };
+    case "audio.recovery": {
+      if (ev.session_id !== s.session?.id) return base;
+      const status = p.status as RecoveryStatus;
+      return { ...base, recovery: { status, message: (p.message as string | null) ?? null } };
+    }
     default:
       return base;
   }
+}
+
+export type CaptionStatus = "listening" | "speaking" | "transcribing" | "reconnecting" | "restarting-audio" | "paused"
+  | "starting" | "saving" | "stopped" | "idle";
+
+/** One status for the caption window, so it is never blank (E-03). Most specific condition first. */
+export function captionStatus(s: LiveState): CaptionStatus {
+  if (s.state === "idle") return s.session === null && s.finals.length ? "stopped" : "idle";
+  if (s.state === "error") return "stopped";
+  if (s.state === "stopping") return "saving";
+  if (s.state === "starting") return "starting";
+  if (s.state === "paused" || s.state === "pausing") return "paused";
+  if (s.recovery?.status === "restarting") return "restarting-audio";
+  const acts = Object.values(s.activity);
+  if (acts.includes("reconnecting")) return "reconnecting";
+  if (acts.includes("transcribing")) return "transcribing";
+  if (acts.includes("speaking")) return "speaking";
+  return "listening";
 }
 
 /** Latest caption lines for the overlay: last N finals plus per-source live cue. */

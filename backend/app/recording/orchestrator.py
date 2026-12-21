@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -31,6 +32,12 @@ CONSENT_TTL_S = 120
 FINISH_TIMEOUT_S = 6.0
 LEVEL_INTERVAL_S = 0.15
 WATCHDOG_INTERVAL_S = 1.0
+DIAG_INTERVAL_S = 3.0
+MIC_STALL_S = 3.0          # microphones deliver frames continuously; none for 3 s means the stream died
+RECOVERY_ATTEMPTS = 3
+RECOVERY_DELAY_S = 1.0
+QUIET_DBFS = -60.0         # below this the computer audio is too quiet to transcribe
+QUIET_HINT_S = 20.0
 SOURCES: tuple[Source, ...] = ("mic", "system")
 
 
@@ -54,6 +61,10 @@ class SourceRuntime:
     first_frame_ms: int | None = None
     level_rms: float = 0.0
     level_peak: float = 0.0
+    last_frame_at: float = 0.0       # monotonic time of the last captured frame
+    frames: int = 0                   # frames since the last diagnostics report
+    diag_peak: float = 0.0            # max peak since the last diagnostics report
+    quiet_since: float | None = None  # system source: start of a run of near-silent audio
 
 
 @dataclass
@@ -94,6 +105,8 @@ class Orchestrator:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ticker: asyncio.Task | None = None
         self._failing = False
+        self._recovering = False
+        self.output_volume: dict | None = None
 
     # ------------------------------------------------------------------ helpers
     def _elapsed_ms(self) -> int:
@@ -242,6 +255,95 @@ class Orchestrator:
             self.repo.update_session(a.id, status="recording")
             self._set_state("recording")
 
+    async def restart_audio(self, session_id: str, mic_device_id: str | None = None,
+                            system_device_id: str | None = None, receipt_id: str | None = None) -> None:
+        """Reopen audio capture without ending the session (same session, same STT streams).
+
+        Switching to a different device needs a fresh consent receipt bound to the new devices, because
+        the consent notice names the devices being captured. Restarting the same devices does not.
+        """
+        async with self._lock:
+            a = self._require_session(session_id)
+            if self.state not in ("recording", "paused"):
+                raise invalid_state()
+            new_mic = mic_device_id or a.mic_device_id
+            new_sys = system_device_id or a.system_device_id
+            if (new_mic, new_sys) != (a.mic_device_id, a.system_device_id):
+                receipt = self._receipts.pop(receipt_id or "", None)
+                if receipt is None or receipt.expires < time.monotonic() or \
+                        (receipt.mic_device_id, receipt.system_device_id) != (new_mic, new_sys):
+                    raise ApiError(403, "CONSENT_REQUIRED", "Confirm consent for the new devices first.")
+                mic_name = self._device_name("mic", new_mic)
+                sys_name = self._device_name("system", new_sys)
+                a.mic_device_id, a.system_device_id, a.mic_name, a.system_name = new_mic, new_sys, mic_name, sys_name
+                self.repo.update_session(a.id, mic_device_id=new_mic, mic_name=mic_name,
+                                         system_device_id=new_sys, system_name=sys_name)
+                self._emit_session(a.id)
+            if self.state == "paused":
+                return  # nothing is capturing; resume opens the (new) devices
+            await self._reopen_capture(a, reason="USER_RESTART")
+
+    def _emit_session(self, session_id: str) -> None:
+        session = self.repo.get_session(session_id)
+        if session is not None:
+            self._set_state(self.state)
+
+    async def _reopen_capture(self, a: ActiveSession, reason: str) -> None:
+        """Close both capture streams (so PortAudio rescans devices), then reopen them. Lock must be held.
+
+        STT connections stay open; the paced sender fills the gap with silence, and the gap is reported.
+        """
+        self._recovering = True
+        runtimes = list(a.runtimes.values())
+        self.hub.emit("audio.recovery", a.id, {"status": "restarting", "reason": reason, "message": None})
+        gap_start = self._elapsed_ms()
+        for rt in runtimes:
+            try:
+                await asyncio.to_thread(rt.capture.close)
+            except Exception:
+                log.exception("capture close failed during recovery")
+        last_error: ApiError | None = None
+        try:
+            for attempt in range(RECOVERY_ATTEMPTS):
+                opened: list[CaptureSource] = []
+                try:
+                    for rt in runtimes:
+                        device_id = a.mic_device_id if rt.source == "mic" else a.system_device_id
+                        rt.capture = self.devices.create(rt.source, device_id)
+                        rt.last_frame_at = self.clock()
+                        await asyncio.to_thread(rt.capture.open, self._frame_handler(rt))
+                        opened.append(rt.capture)
+                    break
+                except ApiError as exc:
+                    last_error = exc
+                    for c in opened:
+                        await asyncio.to_thread(c.close)
+                    await asyncio.sleep(RECOVERY_DELAY_S)
+            else:
+                message = (last_error.message if last_error else "Audio could not be restarted.") + \
+                    " Transcript up to this point was saved."
+                self.hub.emit("audio.recovery", a.id, {"status": "failed", "reason": reason, "message": message})
+                self._recovering = False
+                self._fail_locked("DEVICE_UNAVAILABLE", message)
+                return
+        finally:
+            self._recovering = False
+        gap_end = self._elapsed_ms()
+        for rt in runtimes:
+            self.hub.emit("recording.gap", a.id, {"source": rt.source, "start_ms": gap_start, "end_ms": gap_end,
+                                                  "reason": f"AUDIO_{reason}"})
+        self.hub.emit("audio.recovery", a.id, {"status": "recovered", "reason": reason, "message": None})
+
+    async def _auto_recover(self, reason: str) -> None:
+        if self._recovering or self._failing:
+            return
+        async with self._lock:
+            a = self.active
+            if a is None or self.state != "recording" or not a.runtimes:
+                return
+            log.warning("audio stream lost (%s); restarting capture", reason)
+            await self._reopen_capture(a, reason=reason)
+
     async def stop(self, session_id: str) -> None:
         async with self._lock:
             self._require_session(session_id)
@@ -275,19 +377,35 @@ class Orchestrator:
         self._failing = True
         try:
             async with self._lock:
-                if self.active is None or self.state not in ("recording", "starting", "pausing"):
-                    return
-                log.warning("recording failed: %s", code)
-                await self._close_epoch(graceful=False)
-                self.error = ApiErrorDetail(code=code, message=message, retryable=True)
-                has_text = self.active.final_count > 0
-                session_id = self.active.id
-                self._finalize_session(partial_reason=message if has_text else None, failed=not has_text)
-                self.hub.emit("recording.error", session_id,
-                              {"error": self.error.model_dump(), "partial": has_text})
-                self._set_state("error")
+                await self._fail_inner(code, message)
         finally:
             self._failing = False
+
+    def _fail_locked(self, code: str, message: str) -> None:
+        """Called with the lock already held (from recovery)."""
+        asyncio.ensure_future(self._fail_inner_guarded(code, message))
+
+    async def _fail_inner_guarded(self, code: str, message: str) -> None:
+        if self._failing:
+            return
+        self._failing = True
+        try:
+            async with self._lock:
+                await self._fail_inner(code, message)
+        finally:
+            self._failing = False
+
+    async def _fail_inner(self, code: str, message: str) -> None:
+        if self.active is None or self.state not in ("recording", "starting", "pausing"):
+            return
+        log.warning("recording failed: %s", code)
+        await self._close_epoch(graceful=False)
+        self.error = ApiErrorDetail(code=code, message=message, retryable=True)
+        has_text = self.active.final_count > 0
+        session_id = self.active.id
+        self._finalize_session(partial_reason=message if has_text else None, failed=not has_text)
+        self.hub.emit("recording.error", session_id, {"error": self.error.model_dump(), "partial": has_text})
+        self._set_state("error")
 
     # ------------------------------------------------------------------ epochs
     async def _open_epoch(self) -> None:
@@ -310,7 +428,8 @@ class Orchestrator:
             for source, stream in zip(SOURCES, streams):
                 device_id = a.mic_device_id if source == "mic" else a.system_device_id
                 capture = self.devices.create(source, device_id)
-                runtimes[source] = SourceRuntime(source=source, capture=capture, stream=stream, epoch=epoch)
+                runtimes[source] = SourceRuntime(source=source, capture=capture, stream=stream, epoch=epoch,
+                                                 last_frame_at=self.clock())
             a.runtimes = runtimes
             for source in SOURCES:
                 rt = runtimes[source]
@@ -379,6 +498,9 @@ class Orchestrator:
                 a.offsets[(rt.source, rt.epoch)] = rt.first_frame_ms
             rt.level_rms = max(rt.level_rms, rms)
             rt.level_peak = max(rt.level_peak, peak)
+            rt.diag_peak = max(rt.diag_peak, peak)
+            rt.frames += 1
+            rt.last_frame_at = self.clock()
             if not rt.stream.feed(pcm):
                 asyncio.ensure_future(self._fail("AUDIO_BACKLOG",
                                                  "Audio could not be sent fast enough. The recording was stopped."))
@@ -461,6 +583,7 @@ class Orchestrator:
     # ------------------------------------------------------------------ ticker: levels, clock, watchdog
     async def _tick(self) -> None:
         last_watch = 0.0
+        last_diag = self.clock()
         try:
             while True:
                 await asyncio.sleep(LEVEL_INTERVAL_S)
@@ -477,16 +600,55 @@ class Orchestrator:
                     last_watch = now
                     self.hub.emit("recording.clock", a.id, {"elapsed_ms": self._elapsed_ms(),
                                                             "active_duration_ms": self._active_ms()})
-                    if self.state == "recording":
+                    if self.state == "recording" and not self._recovering:
                         for rt in list(a.runtimes.values()):
-                            if not rt.capture.is_alive():
-                                kind = "microphone" if rt.source == "mic" else "playback device"
-                                asyncio.ensure_future(self._fail(
-                                    "DEVICE_UNAVAILABLE",
-                                    f"The {kind} stopped responding. Transcript up to this point was saved."))
+                            stalled = rt.source == "mic" and now - rt.last_frame_at > MIC_STALL_S
+                            if not rt.capture.is_alive() or stalled:
+                                asyncio.ensure_future(self._auto_recover(
+                                    "DEVICE_LOST" if not rt.capture.is_alive() else "STREAM_STALLED"))
                                 break
+                if now - last_diag >= DIAG_INTERVAL_S and self.state == "recording":
+                    window = now - last_diag
+                    last_diag = now
+                    await self._emit_diagnostics(a, now, window)
         except asyncio.CancelledError:
             pass
+
+    async def _emit_diagnostics(self, a: ActiveSession, now: float, window: float) -> None:
+        """Measured audio health per source (no audio content). Drives the 'too quiet' hints in the UI."""
+        try:
+            self.output_volume = await asyncio.to_thread(self.devices.output_volume)
+        except Exception:
+            self.output_volume = None
+        sources = {}
+        for rt in list(a.runtimes.values()):
+            peak = rt.diag_peak
+            dbfs = round(20 * math.log10(peak), 1) if peak > 0 else None
+            if rt.source == "system":
+                quiet = dbfs is None or dbfs < QUIET_DBFS
+                rt.quiet_since = (rt.quiet_since or now) if quiet else None
+            sources[rt.source] = {
+                "frames_per_s": round(rt.frames / window, 1),
+                "peak_dbfs": dbfs,
+                "last_frame_ms_ago": int((now - rt.last_frame_at) * 1000),
+                "quiet_for_s": int(now - rt.quiet_since) if rt.quiet_since else 0,
+            }
+            rt.frames = 0
+            rt.diag_peak = 0.0
+        hints = []
+        vol = self.output_volume
+        if vol and (vol["muted"] or vol["volume_percent"] < 10):
+            hints.append({"code": "OUTPUT_VOLUME_LOW", "message": (
+                "Windows output is muted." if vol["muted"] else
+                f"Windows output volume is {vol['volume_percent']}%.") +
+                " On this audio driver, Vinxa hears computer audio after the volume slider, so Remote speech may be "
+                "too quiet to transcribe. Raise the volume (30% or more works) or use headphones."})
+        sys_src = sources.get("system")
+        if sys_src and sys_src["quiet_for_s"] >= QUIET_HINT_S and not hints:
+            hints.append({"code": "SYSTEM_AUDIO_SILENT", "message":
+                          f"No computer audio heard on {a.system_name} for {sys_src['quiet_for_s']} s. "
+                          "Check that the meeting plays through this device."})
+        self.hub.emit("audio.diagnostics", a.id, {"sources": sources, "output_volume": vol, "hints": hints})
 
 
 def _split_by_speaker(r: SttResult, source: Source) -> list[tuple[int | None, str, float, float, float | None]]:

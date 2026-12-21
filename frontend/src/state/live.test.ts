@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EventEnvelope, Segment, Session } from "../../../electron/shared/contract";
-import { initialLive, insertFinal, liveReducer, type LiveState } from "./live";
+import { captionStatus, initialLive, insertFinal, liveReducer, type LiveState } from "./live";
 
 const session = { id: "s1", title: "T" } as Session;
 const seg = (id: string, start: number, source: Segment["source"] = "mic"): Segment => ({
@@ -41,6 +41,24 @@ describe("live reducer", () => {
     s = { ...s, finals: [seg("old", 1)] };
     s = liveReducer(s, { type: "event", event: ev("recording.state", { state: "starting", capture_active: false, elapsed_ms: 0, active_duration_ms: 0, active_session: { ...session, id: "s2" } }, 9) });
     expect(s.finals).toHaveLength(0);
+  });
+
+  it("gives the caption window a meaningful status in every phase (E-03)", () => {
+    expect(captionStatus(recording)).toBe("listening");
+    expect(captionStatus({ ...recording, activity: { mic: "speaking", system: "idle" } })).toBe("speaking");
+    expect(captionStatus({ ...recording, activity: { mic: "speaking", system: "reconnecting" } })).toBe("reconnecting");
+    expect(captionStatus({ ...recording, recovery: { status: "restarting", message: null } })).toBe("restarting-audio");
+    expect(captionStatus({ ...recording, state: "paused" })).toBe("paused");
+    expect(captionStatus({ ...recording, state: "stopping" })).toBe("saving");
+  });
+
+  it("tracks audio diagnostics and recovery for the active session only", () => {
+    let s = liveReducer(recording, { type: "event", event: ev("audio.recovery", { status: "restarting", reason: "DEVICE_LOST", message: null }) });
+    expect(s.recovery?.status).toBe("restarting");
+    s = liveReducer(s, { type: "event", event: ev("audio.diagnostics", { sources: {}, output_volume: { volume_percent: 2, muted: false }, hints: [] }, 2) });
+    expect(s.diagnostics?.output_volume?.volume_percent).toBe(2);
+    s = liveReducer(s, { type: "event", event: ev("audio.recovery", { status: "failed", message: "x" }, 3, "other") });
+    expect(s.recovery?.status).toBe("restarting");
   });
 
   it("caps the in-memory caption buffer", () => {

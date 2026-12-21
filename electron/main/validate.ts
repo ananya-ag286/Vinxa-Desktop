@@ -1,5 +1,5 @@
 // Minimal, explicit validators for IPC payloads coming from renderers (untrusted input).
-import type { Language, OverlayPrefs, Settings, StartRequest } from "../shared/contract";
+import type { Language, OverlayPrefs, RestartAudioRequest, Settings, StartRequest } from "../shared/contract";
 
 export class InvalidInput extends Error {}
 
@@ -38,6 +38,19 @@ export function startRequest(v: unknown): StartRequest {
   const o = v as Record<string, unknown>;
   const title = o.title === undefined || o.title === "" ? undefined : text(o.title, 120);
   return { mic_device_id: deviceId(o.mic_device_id), system_device_id: deviceId(o.system_device_id), language: language(o.language), title };
+}
+
+export function restartAudio(v: unknown): RestartAudioRequest {
+  if (v === undefined || v === null) return {};
+  if (typeof v !== "object") throw new InvalidInput("Invalid request.");
+  const o = v as Record<string, unknown>;
+  const out: RestartAudioRequest = {};
+  for (const key of Object.keys(o)) {
+    if (key === "mic_device_id" || key === "system_device_id") out[key] = deviceId(o[key]);
+    else if (key === "consented") out.consented = o[key] === true;
+    else throw new InvalidInput("Unknown field.");
+  }
+  return out;
 }
 
 export function settingsPatch(v: unknown): Partial<Settings> {

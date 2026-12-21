@@ -66,6 +66,12 @@ Electron starts only one backend child; use a Windows-compatible spawn with expl
 - Every REST call and the event WebSocket carry `Authorization: Bearer <token>`. The backend rejects any request with a browser `Origin` header or a non-loopback `Host`.
 - An OS file lock on `data\backend.lock` prevents a second backend from opening the same database. Electron also enforces a single app instance.
 - The renderer is served from a custom `app://vinxa` protocol (path-traversal checked), with a strict CSP (`script-src 'self'`), `sandbox`, `contextIsolation` and no Node integration. Navigation, new windows, webviews and permission requests are denied. IPC handlers check that the sender is a Vinxa window on an allowed origin and validate every argument.
+- Phase 1.1 behaviour:
+  - The start shortcut and the tray open a compact standalone consent window; the dashboard is never shown or focused.
+  - Every new recording shows the caption window, which re-asserts its topmost z-order every 1.5 s while recording and hides itself 5 s after stop.
+  - Device lists are scanned in a short-lived subprocess, because PortAudio's in-process list goes stale while streams are open.
+  - If a capture stream dies or stalls, both capture streams are reopened in the same session and epoch (Gnani connections stay open, the gap is reported). Switching devices mid-session needs a fresh consent receipt.
+  - Read-only Windows volume and mute readings and measured peak levels feed the "too quiet" hints.
 - Windows: the dashboard (custom title bar), an independent frameless caption overlay (`alwaysOnTop` at `screen-saver` level, skip-taskbar, shown inactive so it never steals focus, placement remembered and recovered if off-screen), and a small non-focusable recording badge. The badge appears whenever capture is active and the overlay is hidden. A tray icon reflects the recording state.
 
 Main waits for health/contract version, then enables controls. If child crashes, show backend disconnected, stop recording indicator only when capture known stopped (or clearly say unknown/error), recover persisted segments on restart; no automatic recording restart. Main quit requests bounded shutdown and kills orphan child if necessary; Windows child/job cleanup needs verification. Prevent multiple app instances and multiple active sessions. During recording dashboard close hides; explicit Quit asks stop/save or cancel.

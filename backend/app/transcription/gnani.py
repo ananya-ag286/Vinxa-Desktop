@@ -336,6 +336,7 @@ class GnaniStream:
             self._outage_dropped += drop
 
     async def _reconnect(self) -> None:
+        await self._activity("reconnecting")
         for delay in RECONNECT_DELAYS:
             await asyncio.sleep(delay)
             if self._stopping:
@@ -357,6 +358,7 @@ class GnaniStream:
             self._active = conn
             self._reconnecting = False
             log.info("gnani reconnected (%s)", self.source)
+            await self._activity("idle")
             return
         self._reconnecting = False
         await self._fail("NETWORK_UNAVAILABLE", "Connection to Gnani was lost.")

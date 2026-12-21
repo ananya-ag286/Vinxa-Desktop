@@ -96,8 +96,8 @@ export function createOverlayWindow(ctx: WindowContext, prefs: Prefs): BrowserWi
       if (!win.isDestroyed()) prefs.overlayBounds = win.getBounds();
     }, 400);
   };
-  win.on("moved", persist);
-  win.on("resized", persist);
+  // "move"/"resize" fire for drags and for programmatic moves (e.g. reset); "moved"/"resized" only after drags.
+  for (const ev of ["move", "resize", "moved", "resized"] as const) win.on(ev as "move", persist);
   void win.loadURL(url(ctx, "overlay"));
   return win;
 }
@@ -105,6 +105,38 @@ export function createOverlayWindow(ctx: WindowContext, prefs: Prefs): BrowserWi
 export function resetOverlay(win: BrowserWindow | null, prefs: Prefs) {
   prefs.overlayBounds = null;
   if (win && !win.isDestroyed()) win.setBounds(defaultOverlayBounds());
+}
+
+/** Compact standalone consent popup used by the global shortcut and tray (never opens the dashboard). */
+export function createConsentWindow(ctx: WindowContext): BrowserWindow {
+  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const width = 480;
+  const height = 520;
+  const win = new BrowserWindow({
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    width,
+    height,
+    show: false,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    alwaysOnTop: true,
+    title: "Start recording? — Vinxa",
+    icon: ctx.icon,
+    backgroundColor: "#ffffff",
+    webPreferences: secureWebPreferences(ctx.preload),
+  });
+  win.setAlwaysOnTop(true, "floating");
+  win.once("ready-to-show", () => {
+    win.show();
+    win.focus(); // the user pressed the shortcut to answer this prompt, so it takes focus
+  });
+  void win.loadURL(url(ctx, "consent"));
+  return win;
 }
 
 /** Small always-on-top indicator shown while capture is active and the caption overlay is hidden. */

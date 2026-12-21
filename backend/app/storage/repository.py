@@ -162,7 +162,8 @@ class Repository:
         return session_id
 
     _UPDATABLE = {"title", "ended_at", "elapsed_ms", "active_duration_ms", "status", "notes_status",
-                  "notes_error", "partial_reason", "notes_provider"}
+                  "notes_error", "partial_reason", "notes_provider", "mic_device_id", "mic_name",
+                  "system_device_id", "system_name"}
 
     def update_session(self, session_id: str, **fields: Any) -> None:
         unknown = set(fields) - self._UPDATABLE
