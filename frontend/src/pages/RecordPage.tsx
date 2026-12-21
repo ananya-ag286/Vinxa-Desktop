@@ -7,7 +7,7 @@ import { ConsentDialog } from "../components/ConsentDialog";
 import { DevicePicker } from "../components/DevicePicker";
 import { LevelMeter, NotesStatusBadge, RecordingIndicator } from "../components/status";
 import { TranscriptLine } from "../components/Transcript";
-import { Banner, Button, Card, Dialog, EmptyState, Field, Kbd, SectionTitle, Select, Spinner, TextInput } from "../components/ui";
+import { Banner, Button, Card, Dialog, EmptyState, Field, Kbd, SectionTitle, Spinner, TextInput } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { clock, duration, relativeDay } from "../lib/format";
 import { useLive } from "../state/LiveProvider";
@@ -16,13 +16,13 @@ import { pickDevice, useDevices } from "../state/useDevices";
 export function RecordPage({ openSession }: { openSession: (id: string) => void }) {
   const { live, app, subscribe } = useLive();
   const backendReady = app?.backend === "ready";
-  const devices = useDevices({ poll: backendReady });
+  const devices = useDevices();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mic, setMic] = useState("");
   const [system, setSystem] = useState("");
-  const [language, setLanguage] = useState<Language>("en");
+  const [language, setLanguage] = useState<Language>("auto");
   const [title, setTitle] = useState("");
   const [consentOpen, setConsentOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -39,7 +39,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
       const [s, r] = await Promise.all([call(bridge().getSettings()), call(bridge().getReadiness())]);
       setSettings(s);
       setReadiness(r);
-      setLanguage(s.language ?? "en");
+      setLanguage(s.language ?? "auto");
     } catch (e) {
       setLoadError(errorMessage(e));
     }
@@ -86,7 +86,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
     setStarting(true);
     setStartError(null);
     try {
-      await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system, language }));
+      await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system }));
       await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language, title: title.trim() || undefined }));
       setConsentOpen(false);
       setTitle("");
@@ -135,7 +135,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
         )}
         {actionError && <Banner tone="error" title={actionError} onDismiss={() => setActionError(null)} />}
         {devices.changes && (
-          <Banner tone="info" onDismiss={devices.clearChanges} title={[
+          <Banner tone="info" onDismiss={() => devices.clearChanges()} title={[
             devices.changes.added.length ? `Connected: ${devices.changes.added.map((d) => d.name).join(", ")}` : "",
             devices.changes.removed.length ? `Disconnected: ${devices.changes.removed.map((d) => d.name).join(", ")}` : "",
           ].filter(Boolean).join(" · ")} />
@@ -168,15 +168,14 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
                 <TextInput id="rec-title" placeholder="e.g. Weekly design review" maxLength={120} value={title} onChange={(e) => setTitle(e.target.value)} />
               </Field>
               <DevicePicker devices={list} mic={mic} system={system} setMic={setMic} setSystem={setSystem}
-                onRefresh={() => void devices.refresh()} refreshing={devices.refreshing}
-                scannedAt={devices.list.scanned_at} volume={devices.list.output_volume} />
+                onRefresh={() => void devices.refresh()} refreshing={devices.refreshing} refreshState={devices.manual}
+                error={devices.error} scannedAt={devices.list.scanned_at} scanMs={devices.scanMs} volume={devices.list.output_volume} />
               <div className="grid grid-cols-2 gap-x-4">
-                <Field label="Language" htmlFor="rec-lang" hint={language === "hinglish" ? "Hindi in Devanagari, English words kept in Latin script." : undefined}>
-                  <Select id="rec-lang" value={language} onChange={(e) => setLanguage(e.target.value as Language)}>
-                    {(readiness.languages.length ? readiness.languages : (["en", "hi", "hinglish"] as Language[])).map((l) => (
-                      <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>
-                    ))}
-                  </Select>
+                <Field label="Language">
+                  <div className="flex h-8 items-center rounded-md border border-line bg-sunken px-2.5 text-[13px] text-ink-2"
+                    title="Change in Settings → Advanced">
+                    {language === "auto" ? "Auto-detect · English, Hindi, Hinglish" : `${LANGUAGE_LABELS[language]} (set in Settings)`}
+                  </div>
                 </Field>
                 <Field label="Mode">
                   <div className="flex h-8 items-center gap-2 rounded-md border border-line bg-sunken px-2.5 text-[13px] text-ink-2">
@@ -342,7 +341,8 @@ function LiveSessionCard({ busy, devices, onPause, onResume, onStop, onCaptions,
                 return (
                   <div key={src}>
                     <p className="font-semibold text-ink">{src === "mic" ? "Microphone" : "Computer audio"}</p>
-                    <p>Peak {fmtDb(d?.peak_dbfs)}</p>
+                    <p>Peak {fmtDb(d?.peak_dbfs)}{src === "system" && d?.gain_db ? ` · level boost +${Math.round(d.gain_db)} dB` : ""}</p>
+                    {src === "system" && d?.device && <p className="truncate" title={d.device}>Listening to {d.device}</p>}
                     <p>{d ? `${d.frames_per_s} buffers/s · last ${d.last_frame_ms_ago} ms ago` : "not capturing"}</p>
                     {src === "system" && d && d.quiet_for_s > 0 && <p>Quiet for {d.quiet_for_s} s</p>}
                   </div>
@@ -425,8 +425,8 @@ function SwitchDevicesDialog({ open, onClose, devices, onError }: {
       </>}>
       <div className="space-y-3">
         <DevicePicker devices={list} mic={mic} system={system} setMic={setMic} setSystem={setSystem}
-          onRefresh={() => void devices.refresh()} refreshing={devices.refreshing} scannedAt={devices.list?.scanned_at}
-          volume={devices.list?.output_volume} />
+          onRefresh={() => void devices.refresh()} refreshing={devices.refreshing} refreshState={devices.manual}
+          error={devices.error} scannedAt={devices.list?.scanned_at} scanMs={devices.scanMs} volume={devices.list?.output_volume} />
         <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line bg-canvas px-3 py-2.5 text-[13px]">
           <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[var(--color-accent)]" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
           <span className="text-ink">Everyone in this conversation has agreed to be recorded on these devices. Vinxa captures all sound on the selected output.</span>

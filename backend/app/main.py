@@ -41,7 +41,7 @@ from .transcription.gnani import LANGUAGES, GnaniProvider
 
 log = logging.getLogger("vinxa")
 
-DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "en", "default_mode": "online"}
+DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "auto", "default_mode": "online"}
 
 
 class LocalAuthMiddleware:
@@ -175,16 +175,28 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             volume = None
         return {"devices": [d.model_dump() for d in found], "output_volume": volume, "scanned_at": utc_now()}
 
+    def settings_view() -> dict:
+        s = {**DEFAULT_SETTINGS, **repo.get_settings()}
+        # Auto-detect unless a language was explicitly chosen in Settings > Advanced (older saved values migrate).
+        if not s.get("language_manual"):
+            s["language"] = "auto"
+        s["language_manual"] = bool(s.get("language_manual"))
+        return s
+
     @app.get(f"{api}/settings")
     async def get_settings():
-        return {**DEFAULT_SETTINGS, **repo.get_settings()}
+        return settings_view()
 
     @app.patch(f"{api}/settings")
     async def patch_settings(body: SettingsPatch):
-        if orch.state not in ("idle", "error"):
+        patch = body.model_dump(exclude_unset=True)
+        devices_only = set(patch) <= {"mic_device_id", "system_device_id"}
+        if orch.state not in ("idle", "error") and not devices_only:
             raise ApiError(409, "RECORDING_ACTIVE", "Settings cannot change while recording.")
-        repo.set_settings(body.model_dump(exclude_unset=True))
-        return {**DEFAULT_SETTINGS, **repo.get_settings()}
+        if patch.get("language") == "auto":
+            patch["language_manual"] = False
+        repo.set_settings(patch)
+        return settings_view()
 
     @app.post(f"{api}/consent", status_code=201)
     async def consent(body: ConsentRequest):

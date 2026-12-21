@@ -2,14 +2,14 @@
 
 **Escape Velocity 2.0 · Vinxa Live, Desktop track · Windows 10/11 x64**
 
-> **Status (4 December 2026): Phase 1 MVP implemented, awaiting manual acceptance testing.** All Phase 1 features are built and pass automated tests and live provider tests. Testing with real meetings on real devices is still in progress. See [Verification status](#verification-status) for what has been proven and how.
+> **Status (21 December 2026): Phase 1 MVP and the Phase 1.1 fixes implemented, awaiting manual acceptance testing.** All Phase 1 features are built and pass automated tests and live provider tests. Testing with real meetings on real devices is still in progress. See [Verification status](#verification-status) for what has been proven and how.
 
 ## What it does
 
 Vinxa Desktop is a Windows notetaker that works with any meeting app (Meet, Teams, Zoom or anything else that plays audio). It records your microphone and the selected Windows playback device at the same time, with no meeting bot or plugin.
 
 - Live captions in a floating, draggable, resizable, always-on-top window, labelled **You** (microphone) and **Remote** (computer audio), with timestamps.
-- English, Hindi and Hinglish transcription through Gnani AI Prisma v3.0.
+- English, Hindi and Hinglish transcription through Gnani AI Prisma v3.0. The language is detected automatically for each phrase and kept as spoken, with no translation. A fixed language can be set under Settings → Advanced.
 - Global shortcuts and a tray menu to start, pause, resume and stop, even while another app is focused.
 - A consent prompt before every recording, and a recording indicator that stays on screen even when captions are hidden.
 - After you stop: an AI summary, key decisions and action items (owners only when someone was named), stored locally.
@@ -35,7 +35,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Privacy and data han
 ### Speech-to-text limitations (Gnani Realtime)
 
 - Captions appear when each phrase ends, not word by word (measured: about 1 s after the phrase ends). A "speaking…" cue shows while a phrase is in progress.
-- Hinglish uses Hindi with code-mixed output: Hindi in Devanagari, English words in Latin script.
+- Auto-detect and Hinglish use code-mixed output: Hindi in Devanagari, English words in Latin script.
 - No live speaker diarization: several remote participants all appear as **Remote**.
 - Timestamps are per phrase and approximate (no word-level timestamps).
 - Gnani limits each stream to 15 minutes; Vinxa opens a fresh stream automatically before the limit.
@@ -78,8 +78,8 @@ Do not start the Python backend separately; Electron launches it with a private 
 
 ### Using it
 
-1. On **Record**, check the microphone, the computer audio output (the device your meeting app plays through) and the language, then select **Start recording**. Use **Refresh devices** after plugging in a headset; Vinxa also rescans every few seconds.
-2. Confirm consent. Or, from any app, press `Ctrl+Alt+R`: a small consent popup opens on its own and the dashboard stays hidden. After you confirm, only the caption window appears. It stays on top of other apps; drag or resize it anywhere and Vinxa remembers where. Hiding captions keeps recording, and a small indicator stays visible.
+1. On **Record**, check the microphone and the computer audio output, then select **Start recording**. **Windows default output** follows whatever device Windows plays through, including when it changes mid-meeting. Use **Refresh devices** after plugging in a headset: it shows "Refreshing…" and then how many devices it found. If a scan fails, the previous list stays and is marked out of date.
+2. Confirm consent. Or, from any app, press `Ctrl+Alt+R`: a small consent popup opens at once and the dashboard stays hidden. You can minimize it (press the shortcut again to bring it back) or dismiss it with Escape or Cancel. After you confirm, only the caption window appears. It stays on top of other apps; drag or resize it anywhere and Vinxa remembers where. Its minimize button collapses it to its title bar. Hiding captions keeps recording, and a small indicator stays visible.
 3. If a device stops responding or is replaced mid-meeting, Vinxa restarts the audio streams in the same session (a second or two may be missing) and tells you. You can also use **Restart audio** or **Change devices…** on the live card. Changing devices asks for consent again.
 4. Pause, resume and stop from the caption window, the dashboard, the tray or the shortcuts below. After stopping, the session opens and notes appear a few seconds later.
 5. **Library** searches titles, transcripts, summaries, decisions and action items. Open a session to export Markdown or delete it permanently.
@@ -135,9 +135,9 @@ The live smoke run uses a separate profile under `test-results\smoke\profile`, s
 
 | Evidence | Covers |
 |---|---|
-| Automated routine tests (75 backend + 14 frontend, all passing; 13 more backend tests are opt-in live/hardware) | State machine, consent gating, pause captures nothing, storage, search (incl. Devanagari), deletion down to file bytes, export, notes validation, Gnani protocol against a fake server, overlay and consent UI |
-| Live Gnani tests (synthetic and official sample audio) | Authentication, Prisma v3.0, English/Hindi/Hinglish (exact on samples), two simultaneous streams, ~1 s caption lag, phrase timestamps within 0.2 s, no duplicate captions, reconnect after a dropped connection, Evon notes with correct owners and an unassigned task |
-| Live desktop smoke (real Electron windows, real Gnani, replayed audio, real Windows keystrokes sent to another focused app) | Shortcut opens the consent popup with the dashboard hidden; Cancel starts nothing; accepting starts recording and shows only the caption window; caption window is visible, topmost and above the focused app without taking focus; position and size remembered; captions shortcut hides and restores it while the indicator stays; device rescan and audio restart mid-session keep the same session; pause, resume and stop by shortcut; notes generated |
+| Automated routine tests (87 backend + 28 frontend, all passing; 14 more backend tests are opt-in live/hardware) | State machine, consent gating, pause captures nothing, storage, search (incl. Devanagari), deletion down to file bytes, export, notes validation, Gnani protocol against a fake server, overlay and consent UI |
+| Live Gnani tests (synthetic and official sample audio) | Authentication, Prisma v3.0, English/Hindi/Hinglish (exact on samples), auto-detect switching English → Hindi → Hinglish within one stream, two simultaneous streams, ~1 s caption lag, phrase timestamps within 0.2 s, no duplicate captions, reconnect after a dropped connection, Evon notes with correct owners and an unassigned task |
+| Live desktop smoke (real Electron windows, real Gnani, replayed audio, real Windows keystrokes sent to another focused app) | Shortcut opens the consent popup in under 100 ms with the dashboard hidden; the popup fits without scrolling, minimizes, restores and closes with Escape; Refresh devices reports its result; Cancel starts nothing; accepting starts recording and shows only the caption window; caption window is visible, topmost and above the focused app without taking focus; position and size remembered; captions shortcut hides and restores it while the indicator stays; device rescan and audio restart mid-session keep the same session; pause, resume and stop by shortcut; notes generated |
 | **Pending manual tests** | Real microphone + real meeting audio, Meet/Teams/Zoom, unplugging a real headset mid-meeting, mouse dragging and resizing, multi-monitor, 30-minute session |
 
 ## Troubleshooting
@@ -147,7 +147,7 @@ The live smoke run uses a separate profile under `test-results\smoke\profile`, s
 | "Vinxa’s background service is not running" | Check that `backend\.venv` exists (see Setup). Run `npm run test:backend` to confirm Python works. |
 | "Online transcription is not configured" | Add `GNANI_API_KEY` to `.env` in the repository root and restart Vinxa. |
 | "Gnani rejected the API key" / "no Speech-to-Text access or no credits" | Generate a new key at app.gnani.ai and check its scopes and credit balance. |
-| Remote captions never appear, or the Remote meter barely moves | Check the Windows volume first: on some audio drivers (including the Realtek driver Vinxa was developed on), computer audio is captured **after** the volume slider, so at 2% volume Remote speech is about −73 dBFS and cannot be transcribed. 30% gave −33 dBFS. Vinxa shows a warning when the volume is under 10%; open **Audio diagnostics** on the live card for measured levels. Also pick the output device your meeting app actually plays through. Bluetooth headsets often have two devices (stereo and hands-free); select the one in use. Protected (DRM) audio cannot be captured. |
+| Remote captions never appear, or the Remote meter barely moves | Open **Audio diagnostics** on the live card. It shows which device Vinxa is listening to, the measured level, the level boost, and a warning if the sound is playing on a different device. On some audio drivers (including the Realtek driver Vinxa was developed on), computer audio is captured **after** the volume slider. Vinxa boosts quiet computer audio by up to 24 dB in memory, but near-zero volume (about 2%) or mute is still too quiet; raise it. Vinxa never changes your Windows volume or devices. Also pick the output device your meeting app actually plays through. Bluetooth headsets often have two devices (stereo and hands-free); select the one in use. Protected (DRM) audio cannot be captured. |
 | Your own voice also appears as Remote | Use headphones; speakers feed your voice back into the computer audio. |
 | A shortcut shows "Unavailable" | Another app holds it. Vinxa tries a fallback; otherwise use the tray menu. |
 | Captions window is off-screen | Settings → Caption window → **Reset to bottom center**. |

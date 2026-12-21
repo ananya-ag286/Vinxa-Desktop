@@ -43,50 +43,110 @@ def _unavailable(kind: str) -> ApiError:
 
 # --------------------------------------------------------------------------- WASAPI (production)
 
+DEFAULT_OUTPUT_ID = "system:@default"
+SCAN_TIMEOUT_S = 8.0
+
+
 class WasapiDeviceProvider:
     """Enumerates and opens Windows WASAPI microphone and render-endpoint loopback devices.
 
-    Device IDs are `mic:<name>` / `system:<render endpoint name>`. Names are re-resolved at open
-    time because PortAudio indices change when devices are plugged or unplugged.
+    Device IDs are `mic:<name>` / `system:<render endpoint name>`, plus `system:@default`, which follows
+    the current Windows default playback device (resolved when capture opens, and re-resolved by the
+    orchestrator when the default changes). Names are re-resolved at open time because PortAudio
+    indices change when devices are plugged or unplugged.
     """
 
     is_replay = False
+
+    def __init__(self) -> None:
+        self._scan_lock = threading.Lock()  # one scan at a time; concurrent callers share the result
+        self._last_scan: list[Device] | None = None
+        self._last_scan_started = 0.0
+        self._open_captures = 0
+        self._open_lock = threading.Lock()
+        self.gains: dict[str, float] = {}  # learned level-normalizer gain per output device
 
     def _pa(self):  # imported lazily so tests and non-Windows tooling don't need the wheel loaded
         import pyaudiowpatch as pyaudio
         return pyaudio
 
+    def _scan(self) -> list[dict]:
+        with self._open_lock:
+            capturing = self._open_captures > 0
+        if not capturing:
+            # No stream open: PortAudio fully re-initializes, so an in-process scan is fresh (~30 ms warm).
+            from .enumerate import enumerate_devices
+            with self._open_lock:
+                if self._open_captures == 0:
+                    return enumerate_devices()
+        # Streams open: PortAudio's in-process list is stale, so scan in a short-lived process (~300 ms).
+        out = subprocess.run([sys.executable, "-m", "app.audio.enumerate"], capture_output=True, timeout=SCAN_TIMEOUT_S,
+                             cwd=str(Path(__file__).resolve().parents[2]),
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if out.returncode != 0:
+            raise OSError("device scan failed")
+        return json.loads(out.stdout or b"[]")
+
     def list_devices(self) -> list[Device]:
-        """Fresh scan in a subprocess (PortAudio's in-process list is stale while streams are open)."""
-        try:
-            out = subprocess.run([sys.executable, "-m", "app.audio.enumerate"], capture_output=True, timeout=15,
-                                 cwd=str(Path(__file__).resolve().parents[2]),
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if out.returncode == 0:
-                return [Device(**d) for d in json.loads(out.stdout or b"[]")]
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-            pass
-        from .enumerate import enumerate_devices  # fallback: in-process (may be stale during capture)
-        return [Device(**d) for d in enumerate_devices()]
+        requested = time.monotonic()
+        with self._scan_lock:
+            # Reuse only a scan that *started* after this request (so it is at least as fresh); otherwise rescan.
+            if self._last_scan is not None and self._last_scan_started >= requested:
+                return list(self._last_scan)
+            scan_started = time.monotonic()
+            raw = self._scan()
+            devices = [Device(**d) for d in raw]
+            default = next((d for d in devices if d.source == "system" and d.is_default), None)
+            if default is not None:
+                devices.insert(0, Device(id=DEFAULT_OUTPUT_ID, name=f"Windows default output ({default.name})",
+                                         source="system", is_default=False, sample_rate=default.sample_rate,
+                                         channels=default.channels))
+            self._last_scan, self._last_scan_started = devices, scan_started
+            return list(devices)
 
     def output_volume(self) -> dict | None:
         from .winvol import default_output_volume
         return default_output_volume()
 
+    def render_endpoints(self) -> list[dict]:
+        from .winvol import render_endpoints
+        return render_endpoints()
+
+    def default_output_name(self) -> str | None:
+        info = self.output_volume()
+        return info.get("name") if info else None
+
     def create(self, source: Source, device_id: str) -> CaptureSource:
         prefix = f"{source}:"
         if not device_id.startswith(prefix):
             raise ApiError(422, "INVALID_DEVICE", "Device does not match the requested source.")
-        return WasapiCapture(self._pa(), source, device_id[len(prefix):])
+        name = device_id[len(prefix):]
+        if device_id == DEFAULT_OUTPUT_ID:
+            resolved = self.default_output_name()
+            if not resolved:
+                raise _unavailable("playback device")
+            name = resolved
+        return WasapiCapture(self._pa(), source, name, provider=self)
+
+    def _opened(self, delta: int) -> None:
+        with self._open_lock:
+            self._open_captures = max(0, self._open_captures + delta)
 
 
 class WasapiCapture:
-    def __init__(self, pyaudio_module, source: Source, endpoint_name: str) -> None:
+    def __init__(self, pyaudio_module, source: Source, endpoint_name: str, provider: WasapiDeviceProvider | None = None) -> None:
         self._pyaudio = pyaudio_module
         self.source = source
         self.name = endpoint_name
+        self._provider = provider
         self._pa = None
         self._stream = None
+        self._normalizer: Normalizer | None = None
+        self.format: dict | None = None
+
+    @property
+    def gain_db(self) -> float:
+        return self._normalizer.gain_db if self._normalizer else 0.0
 
     def _resolve(self, pa) -> dict:
         wasapi = pa.get_host_api_info_by_type(self._pyaudio.paWASAPI)
@@ -103,12 +163,19 @@ class WasapiCapture:
         raise _unavailable("microphone")
 
     def open(self, on_frame: FrameCallback) -> None:
+        if self._provider:
+            self._provider._opened(+1)
         pa = self._pyaudio.PyAudio()
         try:
             info = self._resolve(pa)
             rate = int(info["defaultSampleRate"])
             channels = max(1, int(info["maxInputChannels"]))
-            normalizer = Normalizer(rate, channels)
+            # Computer audio is captured after the Windows volume slider on some drivers; normalize its level
+            # (gated, bounded, see LevelNormalizer). The microphone already has Windows mic gain.
+            seed = self._provider.gains.get(self.name, 1.0) if self._provider else 1.0
+            normalizer = Normalizer(rate, channels, normalize_level=self.source == "system", initial_gain=seed)
+            self._normalizer = normalizer
+            self.format = {"sample_rate": rate, "channels": channels, "device": info["name"]}
             continue_flag = self._pyaudio.paContinue
 
             def callback(in_data, frame_count, time_info, status):
@@ -122,9 +189,13 @@ class WasapiCapture:
             self._pa = pa
         except ApiError:
             pa.terminate()
+            if self._provider:
+                self._provider._opened(-1)
             raise
         except Exception as exc:  # PortAudio errors: permission denied, format unsupported, device busy
             pa.terminate()
+            if self._provider:
+                self._provider._opened(-1)
             kind = "microphone" if self.source == "mic" else "playback device"
             raise ApiError(503, "DEVICE_UNAVAILABLE",
                            f"Could not open the {kind}. Check Windows privacy settings and that it is not in exclusive use.",
@@ -139,6 +210,8 @@ class WasapiCapture:
     def close(self) -> None:
         stream, pa = self._stream, self._pa
         self._stream, self._pa = None, None
+        if self._normalizer is not None and self._provider is not None and self._normalizer.agc is not None:
+            self._provider.gains[self.name] = self._normalizer.agc.gain
         try:
             if stream is not None:
                 stream.stop_stream()
@@ -146,6 +219,8 @@ class WasapiCapture:
         finally:
             if pa is not None:
                 pa.terminate()
+                if self._provider:
+                    self._provider._opened(-1)
 
 
 # --------------------------------------------------------------------------- WAV replay (developer only)

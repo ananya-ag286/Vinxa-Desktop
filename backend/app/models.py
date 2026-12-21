@@ -10,7 +10,7 @@ Source = Literal["mic", "system"]
 RecordingState = Literal["idle", "starting", "recording", "pausing", "paused", "stopping", "error"]
 SessionStatus = Literal["recording", "paused", "processing", "completed", "partial", "failed"]
 NotesStatus = Literal["pending", "generating", "ready", "failed", "unavailable"]
-Language = Literal["en", "hi", "hinglish"]
+Language = Literal["auto", "en", "hi", "hinglish"]
 
 
 class Strict(BaseModel):
@@ -128,7 +128,7 @@ class StartRequest(Strict):
     mode: Mode
     mic_device_id: str = Field(min_length=1, max_length=300)
     system_device_id: str = Field(min_length=1, max_length=300)
-    language: Language = "en"
+    language: Language = "auto"
     title: str | None = Field(default=None, max_length=120)
 
 
@@ -144,6 +144,7 @@ class SettingsPatch(Strict):
     mic_device_id: str | None = Field(default=None, max_length=300)
     system_device_id: str | None = Field(default=None, max_length=300)
     language: Language | None = None
+    language_manual: bool | None = None  # True only when chosen in Settings > Advanced
     default_mode: Literal["online"] | None = None
 
 

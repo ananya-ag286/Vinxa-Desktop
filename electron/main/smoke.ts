@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import type { BrowserWindow } from "electron";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Session, ShortcutStatus, Snapshot } from "../shared/contract";
+import type { Latency, Session, ShortcutStatus, Snapshot } from "../shared/contract";
 import type { Backend } from "./backend";
 
 export interface SmokeDeps {
@@ -17,6 +17,7 @@ export interface SmokeDeps {
   backend: Backend;
   windows: () => { main: BrowserWindow | null; overlay: BrowserWindow | null; badge: BrowserWindow | null; consent: BrowserWindow | null };
   shortcuts: () => ShortcutStatus[];
+  latency: () => Latency;
   log: (line: string) => void;
 }
 
@@ -84,22 +85,64 @@ export async function runSmoke(d: SmokeDeps): Promise<boolean> {
     check(!!st.foreground.process && !st.foreground.process.toLowerCase().startsWith("electron"),
       `another app (${st.foreground.process}) has keyboard focus before the shortcut`);
     st = win32(["-Keys", startKey]);
-    check(await waitFor(() => !!d.windows().consent?.isVisible(), 5000), "E-01 shortcut opened the standalone consent popup");
+    check(await waitFor(() => !!d.windows().consent?.isVisible(), 3000), "E-01 shortcut opened the standalone consent popup");
     check(!d.windows().main?.isVisible(), "E-01 dashboard stayed hidden");
-    await sleep(800);
+    await sleep(400);
     await shot(d.windows().consent, "01-consent-popup");
     const before = await snap();
     check(before.state === "idle" && !before.capture_active, "E-01 nothing captured while the popup is open");
 
-    // Cancel path
-    await d.windows().consent!.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(b => b.textContent.trim() === "Cancel").click()`, true);
-    check(await waitFor(() => !d.windows().consent, 3000), "E-01 Cancel closes the popup");
+    const cw = d.windows().consent!;
+    const js = <T,>(code: string) => cw.webContents.executeJavaScript(code, true) as Promise<T>;
+    // Issue 1: latency from the real keystroke handler to the popup's first painted frame (warm app)
+    await waitFor(() => d.latency().shortcut_to_popup_ms.length > 0, 3000);
+    const firstLatency = d.latency().shortcut_to_popup_ms.at(-1) ?? -1;
+    check(firstLatency >= 0 && firstLatency <= 300, `Issue 1 shortcut -> popup painted ${firstLatency} ms (target <= 300)`);
+    check(!(await js<string>(`document.body.innerText`)).includes("Checking audio devices"), "Issue 1 popup shows cached devices, no blocking loader");
+    // Issue 2: compact layout, everything visible without scrolling
+    const layout = await js<{ scroll: number; client: number; startVisible: boolean; h: number }>(`(() => {
+      const body = document.querySelector('[role=dialog] .overflow-y-auto'); const start = [...document.querySelectorAll("button")].find(b => b.textContent.includes("Start recording"));
+      const r = start.getBoundingClientRect(); return { scroll: body.scrollHeight, client: body.clientHeight, startVisible: r.bottom <= innerHeight, h: innerHeight }; })()`);
+    check(layout.scroll <= layout.client + 1 && layout.startVisible, `Issue 2 popup fits without scrolling (content ${layout.scroll}/${layout.client}px, window ${layout.h}px)`);
+    check(!cw.isAlwaysOnTop() || cw.isFocused(), "Issue 2 popup is not permanently always-on-top");
+    // Minimize, then the shortcut restores it (still the same open request, nothing captured)
+    await js(`[...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Minimize").click()`);
+    check(await waitFor(() => cw.isMinimized(), 3000), "Issue 2 Minimize minimizes the popup");
+    check(!d.windows().main?.isVisible() && (await snap()).state === "idle", "Issue 2 minimized popup: no dashboard, no capture");
+    win32(["-Keys", startKey]);
+    check(await waitFor(() => !cw.isMinimized() && cw.isVisible(), 3000), "Issue 2 shortcut restores the minimized popup");
+    // Escape dismisses
+    win32(["-Keys", "{ESC}"]);
+    check(await waitFor(() => !cw.isVisible(), 3000), "Issue 2 Escape dismisses the popup");
+    check((await snap()).state === "idle", "Issue 2 Escape starts nothing");
+
+    // Reopen, Cancel path
+    win32(["-Keys", startKey]);
+    check(await waitFor(() => cw.isVisible(), 3000), "E-01 popup reopened by shortcut");
+    await sleep(300);
+    const warm = d.latency().shortcut_to_popup_ms.at(-1) ?? -1;
+    d.log(`shortcut -> popup latencies (ms): ${d.latency().shortcut_to_popup_ms.join(", ")}`);
+    check(warm <= 300, `Issue 1 repeat open ${warm} ms`);
+    await js(`[...document.querySelectorAll("button")].find(b => b.textContent.trim() === "Cancel").click()`);
+    check(await waitFor(() => !cw.isVisible(), 3000), "E-01 Cancel closes the popup");
     check((await snap()).state === "idle", "E-01 Cancel starts nothing");
+
+    // Issue 3: the real Refresh devices button in the dashboard UI (dashboard stays hidden; its renderer is live)
+    const mw = d.windows().main!;
+    const t0 = Date.now();
+    await mw.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Refresh devices").click()`, true);
+    const refreshed = await waitFor(async () => /Found \d+ microphone/.test(await mw.webContents.executeJavaScript(`document.body.innerText`, true) as string), 12000);
+    check(refreshed, `Issue 3 Refresh devices button rescans and reports success (${Date.now() - t0} ms incl. polling)`);
+    d.log(`device scan latencies (ms): ${d.latency().device_scan_ms.join(", ")}`);
+    for (let i = 0; i < 5; i++) {
+      await mw.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Refresh devices")?.click()`, true);
+    }
+    check(await waitFor(async () => (await mw.webContents.executeJavaScript(`!![...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Refresh devices" && !b.disabled)`, true)) as boolean, 12000),
+      "Issue 3 repeated refresh clicks do not freeze the UI");
 
     // Accept path
     win32(["-Keys", startKey]);
-    check(await waitFor(() => !!d.windows().consent?.isVisible(), 5000), "E-01 popup reopened by shortcut");
-    const cw = d.windows().consent!;
+    check(await waitFor(() => cw.isVisible(), 3000), "E-01 popup reopened for start");
     await waitFor(async () => (await cw.webContents.executeJavaScript(`!!document.querySelector("input[type=checkbox]")`, true)) as boolean, 8000);
     const disabled = await cw.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(b => b.textContent.includes("Start recording")).disabled`, true);
     check(disabled === true, "E-01 Start disabled until consent ticked");
@@ -108,7 +151,8 @@ export async function runSmoke(d: SmokeDeps): Promise<boolean> {
     await cw.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(b => b.textContent.includes("Start recording")).click()`, true);
     check(await waitFor(async () => (await snap()).state === "recording", 15000), "E-01 accepting consent started recording");
     const sid = (await snap()).active_session?.id ?? "";
-    check(await waitFor(() => !d.windows().consent, 3000), "E-01 popup closed after start");
+    d.log(`consent -> recording latency (ms): ${d.latency().start_ms.join(", ")}`);
+    check(await waitFor(() => !cw.isVisible(), 3000), "E-01 popup closed after start");
     check(!d.windows().main?.isVisible(), "E-01 dashboard still hidden after start");
 
     // ---------------- E-03: overlay visible, topmost, above the focused app, focus not stolen
@@ -145,6 +189,14 @@ export async function runSmoke(d: SmokeDeps): Promise<boolean> {
     check(!d.windows().main?.isVisible(), "E-03 dashboard not opened by captions shortcut");
     win32(["-Keys", capKey]);
     check(await waitFor(() => ov()!.isVisible(), 3000), "E-03 captions shortcut restores the caption window");
+    // Issue 2: caption window minimize (collapse to title bar) and restore
+    const ovjs = (code: string) => ov()!.webContents.executeJavaScript(code, true);
+    const fullH = ov()!.getBounds().height;
+    await ovjs(`[...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Minimize to title bar").click()`);
+    check(await waitFor(() => ov()!.getBounds().height <= 40, 3000), `caption window minimizes to its title bar (${ov()!.getBounds().height}px)`);
+    check(ov()!.isVisible() && (await snap()).state === "recording", "minimized captions keep the indicator visible and keep recording");
+    await ovjs(`[...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "Expand captions").click()`);
+    check(await waitFor(() => Math.abs(ov()!.getBounds().height - fullH) <= 4, 3000), "caption window restores its previous size");
 
     // ---------------- E-02: rescan and audio restart during the session
     const dev = await d.backend.request<{ devices: unknown[]; scanned_at: string }>("GET", "/devices");

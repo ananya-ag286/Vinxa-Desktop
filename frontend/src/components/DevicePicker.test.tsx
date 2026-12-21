@@ -22,6 +22,19 @@ describe("DevicePicker (E-02)", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("The selected microphone is disconnected");
   });
 
+  it("shows scanning, success and a stale-list failure message", () => {
+    const base = { devices: [dev("mic:A", "mic"), dev("system:B", "system")], mic: "mic:A", system: "system:B",
+      setMic: () => undefined, setSystem: () => undefined, onRefresh: () => undefined, scannedAt: "2026-12-12T10:00:00Z" };
+    const { rerender } = render(<DevicePicker {...base} refreshing refreshState="scanning" />);
+    expect(screen.getByRole("button", { name: "Refresh devices" })).toBeDisabled();
+    expect(screen.getByText("Scanning…")).toBeInTheDocument();
+    rerender(<DevicePicker {...base} refreshing={false} refreshState="ok" scanMs={41} />);
+    expect(screen.getByText(/Found 1 microphone and 1 output/)).toBeInTheDocument();
+    rerender(<DevicePicker {...base} refreshing={false} refreshState="failed" error="Device scan timed out after 10 s." />);
+    expect(screen.getByText(/timed out/)).toHaveTextContent("may be out of date");
+    expect(screen.getByRole("button", { name: "Refresh devices" })).toBeEnabled(); // never stuck
+  });
+
   it("warns when the Windows output volume is too low to capture Remote speech", () => {
     render(<DevicePicker devices={[]} mic="" system="" setMic={() => undefined} setSystem={() => undefined}
       onRefresh={() => undefined} refreshing={false} volume={{ volume_percent: 2, muted: false }} />);

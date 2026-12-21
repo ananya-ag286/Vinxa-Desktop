@@ -3,7 +3,7 @@
 
 export type Mode = "online" | "offline";
 export type Source = "mic" | "system";
-export type Language = "en" | "hi" | "hinglish";
+export type Language = "auto" | "en" | "hi" | "hinglish";
 export type RecordingState = "idle" | "starting" | "recording" | "pausing" | "paused" | "stopping" | "error";
 export type SessionStatus = "recording" | "paused" | "processing" | "completed" | "partial" | "failed";
 export type NotesStatus = "pending" | "generating" | "ready" | "failed" | "unavailable";
@@ -21,17 +21,42 @@ export interface DeviceList {
   scanned_at: string;
 }
 
+/** Device cache in Electron main. `error` is set when the latest refresh failed (list may be stale). */
+export interface CachedDevices {
+  list: DeviceList | null;
+  scanning: boolean;
+  error: string | null;
+  scan_ms: number | null;
+}
+
+export interface Latency {
+  shortcut_to_popup_ms: number[]; // shortcut press -> consent popup painted
+  device_scan_ms: number[];
+  start_ms: number[]; // consent "Start recording" -> capture confirmed
+}
+
 export interface SourceDiagnostics {
   frames_per_s: number;
-  peak_dbfs: number | null;
+  peak_dbfs: number | null; // measured before any level normalization
   last_frame_ms_ago: number;
   quiet_for_s: number;
+  gain_db?: number; // system source: current level-normalizer gain
+  device?: string; // system source: endpoint actually captured (resolves "Windows default output")
+}
+
+export interface RenderEndpoint {
+  name: string;
+  is_default: boolean;
+  volume_percent: number;
+  muted: boolean;
+  peak: number; // Windows' own meter for that device, 0..1
 }
 
 export interface AudioDiagnostics {
   sources: Partial<Record<Source, SourceDiagnostics>>;
   output_volume: OutputVolume | null;
   hints: { code: string; message: string }[];
+  endpoints?: RenderEndpoint[];
 }
 
 export interface RestartAudioRequest {
@@ -154,6 +179,7 @@ export interface Settings {
   mic_device_id: string | null;
   system_device_id: string | null;
   language: Language;
+  language_manual?: boolean;
   default_mode: Mode;
 }
 
@@ -190,6 +216,7 @@ export interface AppStatus {
   shortcuts: ShortcutStatus[];
   data_dir: string;
   version: string;
+  latency: Latency;
 }
 
 export interface ShortcutStatus {
@@ -221,10 +248,13 @@ export type MainPush =
   | { kind: "app-status"; status: AppStatus }
   | { kind: "open-consent" }
   | { kind: "navigate"; to: "record" | "library" | "settings"; sessionId?: string }
-  | { kind: "overlay-prefs"; prefs: OverlayPrefs };
+  | { kind: "overlay-prefs"; prefs: OverlayPrefs }
+  | { kind: "devices"; cache: CachedDevices }
+  | { kind: "consent-open"; openId: number }
+  | { kind: "overlay-collapsed"; collapsed: boolean };
 
 export const NOTICE_VERSION = "1";
-export const LANGUAGE_LABELS: Record<Language, string> = { en: "English", hi: "Hindi", hinglish: "Hinglish" };
+export const LANGUAGE_LABELS: Record<Language, string> = { auto: "Auto-detect", en: "English", hi: "Hindi", hinglish: "Hinglish" };
 
 export interface VinxaBridge {
   getAppStatus(): Promise<IpcResult<AppStatus>>;
@@ -256,6 +286,14 @@ export interface VinxaBridge {
   restartAudio(req: RestartAudioRequest): Promise<IpcResult<{ state: RecordingState }>>;
   /** Close the standalone consent popup (cancel or after a successful start). */
   closeConsent(): Promise<IpcResult<null>>;
+  /** Minimize the consent popup to the taskbar; the start shortcut or tray restores it. */
+  minimizeConsent(): Promise<IpcResult<null>>;
+  /** Renderer reports the first painted frame after an open request (latency measurement). */
+  consentPainted(openId: number): Promise<IpcResult<null>>;
+  /** Last successful device scan held by Electron main, returned immediately (never scans). */
+  getCachedDevices(): Promise<IpcResult<CachedDevices>>;
+  /** Collapse the caption window to its title bar (minimize) or expand it again. */
+  setOverlayCollapsed(collapsed: boolean): Promise<IpcResult<null>>;
   onPush(listener: (msg: MainPush) => void): () => void;
 }
 
@@ -286,6 +324,10 @@ export const IPC = {
   setOverlayPrefs: "vinxa:set-overlay-prefs",
   restartAudio: "vinxa:restart-audio",
   closeConsent: "vinxa:close-consent",
+  minimizeConsent: "vinxa:minimize-consent",
+  consentPainted: "vinxa:consent-painted",
+  getCachedDevices: "vinxa:get-cached-devices",
+  setOverlayCollapsed: "vinxa:set-overlay-collapsed",
   resetOverlayPosition: "vinxa:reset-overlay-position",
   openDataFolder: "vinxa:open-data-folder",
   push: "vinxa:push",

@@ -1,8 +1,8 @@
-import { CircleStop, EyeOff, GripHorizontal, LayoutDashboard, Pause, Play } from "lucide-react";
+import { ChevronsUpDown, CircleStop, EyeOff, GripHorizontal, LayoutDashboard, Minus, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { RecordingIndicator } from "../components/status";
 import { cx } from "../components/ui";
-import { bridge, call, errorMessage } from "../lib/bridge";
+import { bridge, call, errorMessage, getBridge } from "../lib/bridge";
 import { clock } from "../lib/format";
 import { captionStatus, recentLines, type CaptionStatus } from "../state/live";
 
@@ -42,6 +42,10 @@ export function Overlay() {
   const speaking = (["mic", "system"] as const).filter((s) => live.activity[s] === "speaking" || live.activity[s] === "transcribing");
   const paused = live.state === "paused" || live.state === "pausing";
   const status = captionStatus(live);
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => getBridge()?.onPush((msg) => {
+    if (msg.kind === "overlay-collapsed") setCollapsed(msg.collapsed);
+  }), []);
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -71,10 +75,14 @@ export function Overlay() {
             <CircleStop size={14} />
           </OverlayButton>
           <OverlayButton label="Open Vinxa" onClick={act(() => call(bridge().showDashboard()))}><LayoutDashboard size={14} /></OverlayButton>
+          <OverlayButton label={collapsed ? "Expand captions" : "Minimize to title bar"}
+            onClick={act(() => call(bridge().setOverlayCollapsed(!collapsed)))}>
+            {collapsed ? <ChevronsUpDown size={14} /> : <Minus size={14} />}
+          </OverlayButton>
           <OverlayButton label="Hide captions (keeps recording)" onClick={act(() => call(bridge().hideCaptions()))}><EyeOff size={14} /></OverlayButton>
         </div>
       </div>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-2.5" aria-live="polite"
+      <div ref={scroller} className={cx("min-h-0 flex-1 overflow-y-auto px-4 py-2.5", collapsed && "hidden")} aria-live="polite"
         style={{ fontSize: overlayPrefs.fontSize, lineHeight: 1.4 }}>
         {error ? (
           <p className="text-[13px] text-[#ff8a80]">{error}</p>

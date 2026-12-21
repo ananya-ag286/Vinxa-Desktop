@@ -1,7 +1,7 @@
 import { FolderOpen, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { OverlayPrefs, Readiness } from "../../../electron/shared/contract";
-import { Badge, Banner, Button, Card, Kbd, SectionTitle, Spinner } from "../components/ui";
+import { LANGUAGE_LABELS, type Language, type OverlayPrefs, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { Badge, Banner, Button, Card, Kbd, SectionTitle, Select, Spinner } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { useLive } from "../state/LiveProvider";
 
@@ -14,6 +14,40 @@ function Row({ label, children, hint }: { label: string; children: React.ReactNo
       </div>
       <div className="min-w-0 text-[13px] text-ink-2">{children}</div>
     </div>
+  );
+}
+
+/** Advanced: transcription language. Auto-detect is the default and handles English, Hindi and Hinglish
+ * in the same meeting (Gnani Prisma v3.0 `indic-auto`, per-utterance detection, verified live). */
+function LanguageCard() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    call(bridge().getSettings()).then(setSettings).catch((e) => setError(errorMessage(e)));
+  }, []);
+  const change = async (language: Language) => {
+    try {
+      setSettings(await call(bridge().updateSettings({ language, language_manual: language !== "auto" })));
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  return (
+    <Card>
+      <div className="border-b border-line px-5 pt-4"><SectionTitle>Advanced · Transcription language</SectionTitle></div>
+      <Row label="Language" hint="Auto-detect works for meetings that mix languages">
+        <Select aria-label="Transcription language" className="max-w-xs" value={settings?.language ?? "auto"} disabled={!settings}
+          onChange={(e) => void change(e.target.value as Language)}>
+          {(["auto", "en", "hi", "hinglish"] as Language[]).map((l) => <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>)}
+        </Select>
+        <p className="mt-1.5 text-[12px] text-muted">
+          Auto-detect recognises English, Hindi and Hinglish per phrase on both your microphone and computer audio, and keeps each
+          phrase in the language it was spoken (Hindi in Devanagari, English words in Latin script). It does not translate.
+          Choose a single language only if detection picks the wrong one.
+        </p>
+        {error && <p className="mt-1 text-[12px] text-rec">{error}</p>}
+      </Row>
+    </Card>
   );
 }
 
@@ -67,6 +101,8 @@ export function SettingsPage() {
           </div>
         )}
       </Card>
+
+      <LanguageCard />
 
       <Card>
         <div className="border-b border-line px-5 pt-4"><SectionTitle>Caption window</SectionTitle></div>

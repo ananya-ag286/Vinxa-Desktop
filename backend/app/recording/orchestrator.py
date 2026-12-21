@@ -147,8 +147,8 @@ class Orchestrator:
             raise invalid_state("No matching active recording.")
         return self.active
 
-    def _device_name(self, source: Source, device_id: str) -> str:
-        for d in self.devices.list_devices():
+    def _device_name(self, source: Source, device_id: str, scan: list | None = None) -> str:
+        for d in (scan if scan is not None else self.devices.list_devices()):
             if d.id == device_id and d.source == source:
                 return d.name
         kind = "microphone" if source == "mic" else "playback device"
@@ -195,8 +195,10 @@ class Orchestrator:
             if self.stt is None:
                 raise ApiError(503, "PROVIDER_NOT_CONFIGURED",
                                "Online transcription is not configured. Add GNANI_API_KEY to .env and restart.")
-            mic_name = self._device_name("mic", req.mic_device_id)
-            system_name = self._device_name("system", req.system_device_id)
+            # Validate both selections against one fresh scan (a cached UI list may be out of date).
+            scan = await asyncio.to_thread(self.devices.list_devices)
+            mic_name = self._device_name("mic", req.mic_device_id, scan)
+            system_name = self._device_name("system", req.system_device_id, scan)
             title = (req.title or "").strip() or f"Meeting {datetime.now().strftime('%d %b %Y, %H:%M')}"
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
@@ -418,13 +420,16 @@ class Orchestrator:
         captures: list[CaptureSource] = []
         try:
             for source in SOURCES:
-                stream = self.stt.create_stream(source, a.language, self._result_handler(source, epoch),
-                                                self._failure_handler(epoch),
-                                                on_activity=self._activity_handler(source, epoch),
-                                                on_gap=self._gap_handler(source, epoch),
-                                                request_id=f"{a.id}-{source}-{epoch}")
-                await stream.connect()
-                streams.append(stream)
+                streams.append(self.stt.create_stream(source, a.language, self._result_handler(source, epoch),
+                                                      self._failure_handler(epoch),
+                                                      on_activity=self._activity_handler(source, epoch),
+                                                      on_gap=self._gap_handler(source, epoch),
+                                                      request_id=f"{a.id}-{source}-{epoch}"))
+            # Both provider connections open in parallel (~1.3 s each live; sequential doubled start time).
+            results = await asyncio.gather(*(s.connect() for s in streams), return_exceptions=True)
+            failed = next((r for r in results if isinstance(r, BaseException)), None)
+            if failed is not None:
+                raise failed
             for source, stream in zip(SOURCES, streams):
                 device_id = a.mic_device_id if source == "mic" else a.system_device_id
                 capture = self.devices.create(source, device_id)
@@ -635,20 +640,44 @@ class Orchestrator:
             }
             rt.frames = 0
             rt.diag_peak = 0.0
+        sys_rt = a.runtimes.get("system")
+        if sys_rt is not None and "system" in sources:
+            sources["system"]["gain_db"] = getattr(sys_rt.capture, "gain_db", 0.0)
+            sources["system"]["device"] = getattr(sys_rt.capture, "name", a.system_name)
+        try:
+            endpoints = await asyncio.to_thread(getattr(self.devices, "render_endpoints", lambda: []))
+        except Exception:
+            endpoints = []
         hints = []
         vol = self.output_volume
+        listening_to = sources.get("system", {}).get("device") or a.system_name
         if vol and (vol["muted"] or vol["volume_percent"] < 10):
             hints.append({"code": "OUTPUT_VOLUME_LOW", "message": (
                 "Windows output is muted." if vol["muted"] else
                 f"Windows output volume is {vol['volume_percent']}%.") +
                 " On this audio driver, Vinxa hears computer audio after the volume slider, so Remote speech may be "
-                "too quiet to transcribe. Raise the volume (30% or more works) or use headphones."})
+                "too quiet to transcribe. Raise the volume or use headphones."})
+        # Misrouting: sound is playing on another output than the one Vinxa captures.
+        playing_elsewhere = [e for e in endpoints if e["name"] != listening_to and e["peak"] > 0.01]
+        selected = next((e for e in endpoints if e["name"] == listening_to), None)
+        if playing_elsewhere and (selected is None or selected["peak"] < 0.002):
+            hints.append({"code": "SYSTEM_AUDIO_MISROUTED", "message":
+                          f"Sound is playing on {playing_elsewhere[0]['name']}, but Vinxa is listening to {listening_to}. "
+                          "Choose that device (or Windows default output) with Change devices."})
         sys_src = sources.get("system")
+        if sys_src and selected and selected["peak"] > 0.01 and sys_src["peak_dbfs"] is None:
+            hints.append({"code": "SYSTEM_CAPTURE_FAILING", "message":
+                          f"Windows reports sound on {listening_to}, but Vinxa receives no audio from it. Select Restart audio."})
         if sys_src and sys_src["quiet_for_s"] >= QUIET_HINT_S and not hints:
             hints.append({"code": "SYSTEM_AUDIO_SILENT", "message":
-                          f"No computer audio heard on {a.system_name} for {sys_src['quiet_for_s']} s. "
+                          f"No computer audio heard on {listening_to} for {sys_src['quiet_for_s']} s. "
                           "Check that the meeting plays through this device."})
-        self.hub.emit("audio.diagnostics", a.id, {"sources": sources, "output_volume": vol, "hints": hints})
+        self.hub.emit("audio.diagnostics", a.id, {"sources": sources, "output_volume": vol, "hints": hints,
+                                                  "endpoints": endpoints})
+        # "Windows default output" follows the default device: if it changed, reopen capture on the new one.
+        if a.system_device_id.endswith("@default") and vol and vol.get("name") and sys_rt is not None \
+                and getattr(sys_rt.capture, "name", None) not in (None, vol["name"]):
+            asyncio.ensure_future(self._auto_recover("DEFAULT_OUTPUT_CHANGED"))
 
 
 def _split_by_speaker(r: SttResult, source: Source) -> list[tuple[int | None, str, float, float, float | None]]:

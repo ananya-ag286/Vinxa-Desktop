@@ -3,7 +3,7 @@ import type { Language, OverlayPrefs, RestartAudioRequest, Settings, StartReques
 
 export class InvalidInput extends Error {}
 
-const LANGS: Language[] = ["en", "hi", "hinglish"];
+const LANGS: Language[] = ["auto", "en", "hi", "hinglish"];
 const ID_RE = /^[0-9a-f-]{36}$/i;
 
 export function sessionId(v: unknown): string {
@@ -60,6 +60,7 @@ export function settingsPatch(v: unknown): Partial<Settings> {
   for (const key of Object.keys(o)) {
     if (key === "mic_device_id" || key === "system_device_id") out[key] = deviceId(o[key]);
     else if (key === "language") out.language = language(o[key]);
+    else if (key === "language_manual") out.language_manual = o[key] === true;
     else throw new InvalidInput("Unknown setting.");
   }
   return out;

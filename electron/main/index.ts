@@ -8,13 +8,14 @@ import { join, normalize, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   IPC, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
-  type ShortcutStatus, type Snapshot,
+  type ShortcutStatus, type Snapshot, type CachedDevices, type DeviceList, type Latency,
 } from "../shared/contract";
 import { Backend, BackendError } from "./backend";
 import { Prefs } from "./prefs";
 import * as v from "./validate";
 import {
-  APP_ORIGIN, createBadgeWindow, createConsentWindow, createMainWindow, createOverlayWindow, resetOverlay, type WindowContext,
+  APP_ORIGIN, createBadgeWindow, createConsentWindow, createMainWindow, createOverlayWindow, placeConsentWindow, resetOverlay,
+  type WindowContext,
 } from "./windows";
 
 const DEV = !app.isPackaged && process.env.VINXA_DEV === "1";
@@ -73,6 +74,7 @@ function appStatus(): AppStatus {
     events_connected: backend.eventsConnected,
     shortcuts: shortcutStatus,
     data_dir: join(app.getPath("userData"), "data"),
+    latency,
     version: app.getVersion(),
   };
 }
@@ -162,29 +164,134 @@ function syncIndicators() {
 
 // ------------------------------------------------------------------ controller (shared by IPC, tray, hotkeys)
 
+// ------------------------------------------------------------------ consent popup (preloaded, reused)
+
+let consentOpenId = 0;
+let consentOpenedAt = 0;
+let consentOpen = false; // logically open (visible or minimized)
+const latency: Latency = { shortcut_to_popup_ms: [], device_scan_ms: [], start_ms: [] };
+const record = (list: number[], ms: number) => {
+  list.push(Math.round(ms));
+  if (list.length > 20) list.shift();
+};
+
+function ensureConsentWindow(): BrowserWindow {
+  if (consentWin && !consentWin.isDestroyed()) return consentWin;
+  consentWin = createConsentWindow(ctx());
+  consentWin.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault(); // Alt+F4 / taskbar close = Cancel; keep the window for the next shortcut
+      closeConsent();
+    }
+  });
+  consentWin.on("closed", () => {
+    consentWin = null;
+  });
+  return consentWin;
+}
+
 /**
- * Global shortcut / tray start. Opens the compact standalone consent popup only; the dashboard is not
+ * Global shortcut / tray start. Shows the compact standalone consent popup only; the dashboard is not
  * shown, restored or focused (E-01). Capture never starts without the user confirming consent there.
+ * The window is preloaded, so this only shows it; the renderer resets its consent state on `consent-open`.
  */
 function requestStartFromAnywhere() {
   if (isActive() || backend.status !== "ready") {
     if (backend.status !== "ready") notifyError(new BackendError({ code: "BACKEND_UNAVAILABLE", message: "Vinxa is still starting.", retryable: true, request_id: null }, 503));
     return;
   }
-  if (consentWin && !consentWin.isDestroyed()) {
-    consentWin.show();
-    consentWin.focus();
+  const win = ensureConsentWindow();
+  if (consentOpen) {
+    // Already open (possibly minimized): restore it, keep what the user already ticked.
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.setAlwaysOnTop(true, "floating");
+    win.focus();
     return;
   }
-  consentWin = createConsentWindow(ctx());
-  consentWin.on("closed", () => {
-    consentWin = null;
-  });
+  consentOpen = true;
+  consentOpenId += 1;
+  consentOpenedAt = performance.now();
+  placeConsentWindow(win);
+  push({ kind: "consent-open", openId: consentOpenId }, [win]);
+  win.setAlwaysOnTop(true, "floating"); // in front when it appears; dropped on blur so it never obstructs
+  win.show();
+  win.focus();
+  void refreshDevices(); // background: the popup renders cached devices immediately
 }
 
 function closeConsent() {
-  if (consentWin && !consentWin.isDestroyed()) consentWin.close();
-  consentWin = null;
+  consentOpen = false;
+  if (consentWin && !consentWin.isDestroyed()) {
+    consentWin.setAlwaysOnTop(false);
+    consentWin.hide();
+  }
+}
+
+// ------------------------------------------------------------------ device cache (single flight + timeout)
+
+const DEVICE_SCAN_TIMEOUT_MS = 10_000;
+let deviceCache: CachedDevices = { list: null, scanning: false, error: null, scan_ms: null };
+let scanInFlight: Promise<CachedDevices> | null = null;
+
+function publishDevices() {
+  push({ kind: "devices", cache: deviceCache });
+}
+
+/**
+ * One scan at a time; background callers during a scan share it. A manual refresh (`fresh`) that arrives
+ * mid-scan waits for it and then scans again, so the result always reflects devices at or after the click.
+ * A failed scan keeps the last good list (marked stale with `error`).
+ */
+function refreshDevices(fresh = false): Promise<CachedDevices> {
+  if (scanInFlight) return fresh ? scanInFlight.then(() => refreshDevices(false)) : scanInFlight;
+  deviceCache = { ...deviceCache, scanning: true };
+  publishDevices();
+  const t0 = performance.now();
+  scanInFlight = (async () => {
+    try {
+      const list = await Promise.race([
+        backend.request<DeviceList>("GET", "/devices"),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), DEVICE_SCAN_TIMEOUT_MS)),
+      ]);
+      const ms = performance.now() - t0;
+      record(latency.device_scan_ms, ms);
+      deviceCache = { list, scanning: false, error: null, scan_ms: Math.round(ms) };
+    } catch (e) {
+      const message = e instanceof Error && e.message === "timeout" ? "Device scan timed out after 10 s."
+        : e instanceof BackendError ? e.detail.message : "Device scan failed.";
+      deviceCache = { ...deviceCache, scanning: false, error: message };
+    } finally {
+      scanInFlight = null;
+    }
+    publishDevices();
+    return deviceCache;
+  })();
+  return scanInFlight;
+}
+
+// ------------------------------------------------------------------ caption window collapse ("minimize")
+
+let overlayCollapsed = false;
+let overlayExpandedHeight = 184;
+const OVERLAY_BAR_HEIGHT = 36;
+
+function setOverlayCollapsed(collapsed: boolean) {
+  const w = overlayWin;
+  if (!w || w.isDestroyed() || collapsed === overlayCollapsed) return;
+  const b = w.getBounds();
+  if (collapsed) {
+    overlayExpandedHeight = b.height;
+    w.setMinimumSize(360, OVERLAY_BAR_HEIGHT);
+    w.setBounds({ ...b, height: OVERLAY_BAR_HEIGHT });
+    w.setResizable(false);
+  } else {
+    w.setResizable(true);
+    w.setMinimumSize(360, 120);
+    w.setBounds({ ...b, height: Math.max(120, overlayExpandedHeight) });
+  }
+  overlayCollapsed = collapsed;
+  push({ kind: "overlay-collapsed", collapsed }, [w]);
 }
 
 async function pauseOrResume() {
@@ -359,7 +466,30 @@ function handle<T>(channel: string, fn: (...args: unknown[]) => Promise<T> | T) 
 function registerIpc() {
   handle(IPC.getAppStatus, () => appStatus());
   handle(IPC.getReadiness, () => backend.request("GET", "/readiness"));
-  handle(IPC.listDevices, () => backend.request("GET", "/devices"));
+  handle(IPC.listDevices, async () => {
+    const c = await refreshDevices(true);
+    if (c.error || !c.list) throw new BackendError({ code: "DEVICE_SCAN_FAILED", message: c.error ?? "Device scan failed.", retryable: true, request_id: null }, 503);
+    return c.list;
+  });
+  handle(IPC.getCachedDevices, () => deviceCache);
+  handle(IPC.minimizeConsent, () => {
+    consentWin?.setAlwaysOnTop(false);
+    consentWin?.minimize();
+    return null;
+  });
+  handle(IPC.consentPainted, (id) => {
+    if (typeof id === "number" && id === consentOpenId && consentOpenedAt) {
+      const ms = performance.now() - consentOpenedAt;
+      record(latency.shortcut_to_popup_ms, ms);
+      consentOpenedAt = 0;
+      console.log(`[latency] shortcut->consent popup painted: ${Math.round(ms)} ms`);
+    }
+    return null;
+  });
+  handle(IPC.setOverlayCollapsed, (collapsed) => {
+    setOverlayCollapsed(collapsed === true);
+    return null;
+  });
   handle(IPC.getSettings, () => backend.request("GET", "/settings"));
   handle(IPC.updateSettings, (patch) => backend.request("PATCH", "/settings", v.settingsPatch(patch)));
   handle(IPC.getSnapshot, async () => {
@@ -374,12 +504,18 @@ function registerIpc() {
       accepted: true, notice_version: "1", mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
     });
     captionsWanted = true;
+    const tStart = performance.now();
     const res = await backend.request<{ session_id: string; state: RecordingState }>("POST", "/recording/start", {
       receipt_id: receipt.receipt_id, mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       language: req.language, ...(req.title ? { title: req.title } : {}),
     });
+    record(latency.start_ms, performance.now() - tStart);
+    console.log(`[latency] consent confirmed->recording: ${Math.round(performance.now() - tStart)} ms`);
     lastSessionId = res.session_id;
     activeDevices = { mic: req.mic_device_id, system: req.system_device_id };
+    // Hide the popup BEFORE showing captions: Windows then hands focus back to the app the user was in,
+    // instead of to the (topmost) caption window.
+    if (consentOpen) closeConsent();
     showOverlayInactive(); // captions appear as soon as capture is confirmed, whichever window started it
     syncIndicators();
     return res;
@@ -564,6 +700,7 @@ app.whenReady().then(async () => {
   mainWin = createMainWindow(ctx());
   overlayWin = createOverlayWindow(ctx(), prefs);
   badgeWin = createBadgeWindow(ctx());
+  ensureConsentWindow(); // preloaded hidden, so the start shortcut only has to show it
   overlayWin.on("close", (e) => {
     if (!quitting) {
       e.preventDefault();
@@ -590,6 +727,10 @@ app.whenReady().then(async () => {
     await backend.start();
     snapshot = await backend.request<Snapshot>("GET", "/recording");
     onStateChanged();
+    void refreshDevices(); // warm the device cache so the first consent popup shows devices instantly
+    setInterval(() => {
+      if (!isActive()) void refreshDevices(); // keep the cache current while idle (in-process scan, ~40 ms)
+    }, 15_000);
   } catch {
     /* status already pushed; UI shows the error */
   }
@@ -604,6 +745,7 @@ app.whenReady().then(async () => {
       backend,
       windows: () => ({ main: mainWin, overlay: overlayWin, badge: badgeWin, consent: consentWin }),
       shortcuts: () => shortcutStatus,
+      latency: () => latency,
       log: (line) => process.stdout.write(`[smoke] ${line}\n`),
     });
     quitting = true;

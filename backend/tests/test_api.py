@@ -351,9 +351,12 @@ def test_restart_recovers_partial_session_with_duration(harness, tmp_path):
 
 def test_settings_roundtrip_and_validation(harness):
     client, *_ = harness()
-    assert client.get("/api/v1/settings").json()["language"] == "en"
+    assert client.get("/api/v1/settings").json()["language"] == "auto"  # Auto-detect is the default
     r = client.patch("/api/v1/settings", json={"mic_device_id": MIC, "language": "hinglish"})
-    assert r.json()["mic_device_id"] == MIC and r.json()["language"] == "hinglish"
+    assert r.json()["mic_device_id"] == MIC and r.json()["language"] == "auto"  # not manual: stays Auto-detect
+    r = client.patch("/api/v1/settings", json={"language": "hinglish", "language_manual": True})
+    assert r.json()["language"] == "hinglish" and r.json()["language_manual"] is True
+    assert client.patch("/api/v1/settings", json={"language": "auto"}).json()["language_manual"] is False
     assert client.patch("/api/v1/settings", json={"language": "xx"}).status_code == 422
     assert client.patch("/api/v1/settings", json={"api_key": "x"}).status_code == 422
 

@@ -59,5 +59,34 @@ def test_normalizer_on_48k_stereo_fixture():
     assert peak_seen > 0.05
 
 
+def test_level_normalizer_raises_quiet_speech_but_never_silence():
+    from app.audio.dsp import LevelNormalizer
+    agc = LevelNormalizer()
+    silence = np.zeros(1600)
+    noise_floor = np.full(1600, 5.0)  # about -76 dBFS: below the gate
+    assert np.array_equal(agc.process(silence), silence)
+    assert np.array_equal(agc.process(noise_floor), noise_floor)
+    t = np.arange(1600) / 16000
+    quiet = 2600 * np.sin(2 * np.pi * 300 * t)  # about -22 dBFS, like the measured loopback
+    out = None
+    for _ in range(60):
+        out = agc.process(quiet)
+    peak_db = 20 * np.log10(np.max(np.abs(out)) / 32768)
+    assert -10 < peak_db < -6 and agc.gain_db <= 24
+    loud = 30000 * np.sin(2 * np.pi * 300 * t)  # never clips loud input
+    assert np.max(np.abs(agc.process(loud))) < 32768
+    assert np.array_equal(agc.process(silence), silence)  # still gated after speech
+
+
+def test_normalizer_reports_pre_gain_levels():
+    quiet = (2600 * np.sin(2 * np.pi * 300 * np.arange(4800) / 48000)).astype("<i2")
+    n = Normalizer(48000, 1, normalize_level=True)
+    for _ in range(30):
+        pcm, rms, peak = n.process(quiet.tobytes())
+    assert abs(peak - 2600 / 32768) < 0.01  # meter shows the real level
+    assert np.max(np.abs(np.frombuffer(pcm, "<i2"))) > 8000  # sent audio is normalized
+    assert n.gain_db > 6
+
+
 def test_levels_silence_is_zero():
     assert levels(np.zeros(1600)) == (0.0, 0.0)

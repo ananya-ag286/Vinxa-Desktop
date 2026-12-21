@@ -72,6 +72,7 @@ class FakeDeviceProvider:
         if device_id not in known:
             raise ApiError(503, "DEVICE_UNAVAILABLE", "unknown fake device", True)
         cap = FakeCapture(self, source)
+        cap.name = device_id.split(":", 1)[1]  # like WasapiCapture: the endpoint actually captured
         self.captures[source] = cap
         return cap
 

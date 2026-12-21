@@ -107,36 +107,40 @@ export function resetOverlay(win: BrowserWindow | null, prefs: Prefs) {
   if (win && !win.isDestroyed()) win.setBounds(defaultOverlayBounds());
 }
 
-/** Compact standalone consent popup used by the global shortcut and tray (never opens the dashboard). */
+export const CONSENT_SIZE = { width: 420, height: 352 }; // fits the default content at 100–150% scaling; body scrolls only when "Change" expands
+
+/**
+ * Compact standalone consent popup used by the global shortcut and tray (never opens the dashboard).
+ * Created hidden at app start and reused, so pressing the shortcut only has to show an already-rendered
+ * window. It is not permanently topmost: it comes to the front when opened and stays there only while
+ * focused, so it never blocks other apps.
+ */
 export function createConsentWindow(ctx: WindowContext): BrowserWindow {
-  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-  const width = 480;
-  const height = 520;
   const win = new BrowserWindow({
-    x: Math.round(area.x + (area.width - width) / 2),
-    y: Math.round(area.y + (area.height - height) / 2),
-    width,
-    height,
+    ...CONSENT_SIZE,
     show: false,
     frame: false,
     resizable: false,
-    minimizable: false,
+    minimizable: true,
     maximizable: false,
     fullscreenable: false,
     skipTaskbar: false,
-    alwaysOnTop: true,
     title: "Start recording? — Vinxa",
     icon: ctx.icon,
     backgroundColor: "#ffffff",
     webPreferences: secureWebPreferences(ctx.preload),
   });
-  win.setAlwaysOnTop(true, "floating");
-  win.once("ready-to-show", () => {
-    win.show();
-    win.focus(); // the user pressed the shortcut to answer this prompt, so it takes focus
-  });
+  win.on("blur", () => win.setAlwaysOnTop(false));
   void win.loadURL(url(ctx, "consent"));
   return win;
+}
+
+/** Center on the display under the cursor, fitted to that display's work area (DPI-independent DIPs). */
+export function placeConsentWindow(win: BrowserWindow) {
+  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const width = Math.min(CONSENT_SIZE.width, area.width - 16);
+  const height = Math.min(CONSENT_SIZE.height, area.height - 16);
+  win.setBounds({ x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height });
 }
 
 /** Small always-on-top indicator shown while capture is active and the caption overlay is hidden. */

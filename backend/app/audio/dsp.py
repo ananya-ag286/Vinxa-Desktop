@@ -81,14 +81,64 @@ def levels(x: np.ndarray) -> tuple[float, float]:
     return float(np.sqrt(np.mean(scaled * scaled))), float(np.max(np.abs(scaled)))
 
 
-class Normalizer:
-    """Native PCM16 interleaved bytes -> 16 kHz mono PCM16 bytes, plus level of the chunk."""
+class LevelNormalizer:
+    """Bounded, gated automatic gain for quiet but real computer audio.
 
-    def __init__(self, in_rate: int, channels: int) -> None:
+    Measured on the dev machine: WASAPI loopback is captured after the Windows volume slider, so speech at
+    18% volume peaked at -22 dBFS and Gnani dropped the first sentence; the same capture normalized to
+    -6 dBFS was transcribed completely. This raises a quiet signal towards a target level.
+
+    It never creates sound: chunks whose peak is below the gate (-70 dBFS, i.e. silence or noise floor)
+    pass through unchanged, gain is capped at +24 dB, rises slowly and falls fast (no pumping or
+    clipping). Gain is reported in diagnostics.
+    """
+
+    TARGET_PEAK = 0.4      # about -8 dBFS
+    GATE_PEAK = 10 ** (-70 / 20)
+    MAX_GAIN = 10 ** (24 / 20)
+    ATTACK = 0.5           # fraction moved towards a lower gain per chunk (fast)
+    RELEASE = 0.3          # fraction moved towards a higher gain per 100 ms chunk (~0.6 s to 90%)
+
+    def __init__(self, initial_gain: float = 1.0) -> None:
+        self.gain = min(self.MAX_GAIN, max(1.0, initial_gain))
+        self.env = 0.0  # slowly decaying peak envelope (0..1)
+
+    @property
+    def gain_db(self) -> float:
+        return round(20 * np.log10(self.gain), 1)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if x.size == 0:
+            return x
+        peak = float(np.max(np.abs(x))) / 32768.0
+        if peak < self.GATE_PEAK:
+            return x  # silence: leave untouched
+        self.env = max(peak, self.env * 0.97)
+        desired = min(self.MAX_GAIN, max(1.0, self.TARGET_PEAK / max(self.env, 1e-9)))
+        rate = self.ATTACK if desired < self.gain else self.RELEASE
+        self.gain += (desired - self.gain) * rate
+        gain = min(self.gain, 0.98 / peak)  # never clip this chunk
+        return x * gain
+
+
+class Normalizer:
+    """Native PCM16 interleaved bytes -> 16 kHz mono PCM16 bytes, plus level of the chunk.
+
+    Levels are measured before any gain, so meters and diagnostics show the real captured level.
+    """
+
+    def __init__(self, in_rate: int, channels: int, normalize_level: bool = False, initial_gain: float = 1.0) -> None:
         self.channels = channels
         self.resampler = StreamResampler(in_rate)
+        self.agc = LevelNormalizer(initial_gain) if normalize_level else None
+
+    @property
+    def gain_db(self) -> float:
+        return self.agc.gain_db if self.agc else 0.0
 
     def process(self, data: bytes) -> tuple[bytes, float, float]:
         mono = downmix_int16(data, self.channels)
         rms, peak = levels(mono)
+        if self.agc is not None:
+            mono = self.agc.process(mono)
         return to_pcm16(self.resampler.process(mono)), rms, peak

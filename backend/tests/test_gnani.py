@@ -142,7 +142,8 @@ async def test_sender_keeps_up_with_real_time():
     assert stream.total_sent_bytes >= 32000 * 2.6
 
 
-@pytest.mark.parametrize("language,code,fmt", [("en", "en-IN", "transcribe"), ("hi", "hi-IN", "transcribe")])
+@pytest.mark.parametrize("language,code,fmt", [("en", "en-IN", "transcribe"), ("hi", "hi-IN", "transcribe"),
+                                              ("auto", "indic-auto", "codemix")])
 async def test_other_languages(language, code, fmt):
     async with FakeGnani() as server:
         rec = Recorder()

@@ -32,6 +32,10 @@ const bridge: VinxaBridge = {
   openDataFolder: () => call(IPC.openDataFolder),
   restartAudio: (req) => call(IPC.restartAudio, req),
   closeConsent: () => call(IPC.closeConsent),
+  minimizeConsent: () => call(IPC.minimizeConsent),
+  consentPainted: (openId) => call(IPC.consentPainted, openId),
+  getCachedDevices: () => call(IPC.getCachedDevices),
+  setOverlayCollapsed: (collapsed) => call(IPC.setOverlayCollapsed, collapsed),
   onPush: (listener) => {
     const handler = (_e: IpcRendererEvent, msg: MainPush) => listener(msg);
     ipcRenderer.on(IPC.push, handler);

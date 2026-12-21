@@ -185,6 +185,22 @@ def test_rest_auth_model_and_language(lang):
 # ------------------------------------------------------------------ realtime per language
 
 @needs_gnani
+@pytest.mark.skipif(not (LIVE and CONFIG.gnani_api_key), reason="set VINXA_LIVE_TESTS=1 and GNANI_API_KEY")
+def test_realtime_auto_detect_switches_language_mid_stream():
+    """Auto-detect (indic-auto + codemix): English, then Hindi, then Hinglish in ONE stream, no translation."""
+    gap = b"\x00\x00" * 16000
+    pcm = read_pcm(sample("en")) + gap + read_pcm(sample("hi")) + gap + read_pcm(sample("hinglish"))
+    col = asyncio.run(stream_pcm(gnani(), "system", "auto", pcm))
+    got = [(r.language, r.text) for _, r in col.results]
+    print(f"\nAUTO: {json.dumps(got, ensure_ascii=False)}")
+    record_metric("realtime_auto_mixed", got)
+    assert not col.failures and len(got) == 3
+    assert got[0][0] == "en-IN" and "help" in got[0][1].lower()
+    assert got[1][0] == "hi-IN" and "नमस्ते" in got[1][1]                      # kept in Devanagari, not translated
+    assert "account" in got[2][1] and "करना" in got[2][1]                     # code-mixed: English Latin + Hindi
+
+
+@needs_gnani
 @pytest.mark.parametrize("lang", ["en", "hi", "hinglish"])
 def test_realtime_language(lang):
     pcm = read_pcm(sample(lang))

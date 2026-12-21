@@ -94,6 +94,40 @@ def test_switch_while_paused_applies_on_resume(harness):
     assert client.post("/api/v1/recording/resume", json={"session_id": sid}).json()["state"] == "recording"
 
 
+def test_diagnostics_detect_sound_on_another_output(harness, monkeypatch):
+    """Misrouting: Windows meters show sound on a device other than the one being captured."""
+    from app.recording import orchestrator as o
+    monkeypatch.setattr(o, "DIAG_INTERVAL_S", 0.3)
+    client, devices, *_ = harness()
+    devices.render_endpoints = lambda: [
+        {"name": "Fake Speakers", "is_default": False, "volume_percent": 50, "muted": False, "peak": 0.0},
+        {"name": "Bluetooth Headphones", "is_default": True, "volume_percent": 60, "muted": False, "peak": 0.4}]
+    with client.websocket_connect("/api/v1/events") as ws:
+        ws.receive_json()
+        start(client)
+        for _ in range(400):
+            ev = ws.receive_json()
+            if ev["type"] == "audio.diagnostics":
+                break
+            devices.push_all(0.05)
+    hint = next(h for h in ev["payload"]["hints"] if h["code"] == "SYSTEM_AUDIO_MISROUTED")
+    assert "Bluetooth Headphones" in hint["message"] and "Fake Speakers" in hint["message"]
+
+
+def test_sources_are_routed_independently(harness):
+    """Mic results become You, system results become Remote; neither stream feeds the other."""
+    stt = ScriptedSttProvider(script={"mic": [("mine", None)], "system": [("theirs", None)]})
+    client, devices, stt, notes, repo = harness(stt=stt)
+    sid = start(client)
+    devices.captures["system"].push(0.6)  # only computer audio
+    wait_for(lambda: repo.list_segments(sid)[1] == 1)
+    assert [(s.source, s.speaker, s.text) for s in repo.list_segments(sid)[0]] == [("system", "Remote", "theirs")]
+    assert stt.bytes_by_source.get("mic", 0) == 0
+    devices.captures["mic"].push(0.6)
+    wait_for(lambda: repo.list_segments(sid)[1] == 2)
+    assert {(s.source, s.speaker) for s in repo.list_segments(sid)[0]} == {("system", "Remote"), ("mic", "You")}
+
+
 def test_diagnostics_hint_for_low_output_volume(harness, monkeypatch):
     from app.recording import orchestrator as o
     monkeypatch.setattr(o, "DIAG_INTERVAL_S", 0.3)

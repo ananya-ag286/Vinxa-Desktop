@@ -44,7 +44,10 @@ RECONNECT_KEEP_BYTES = BYTES_PER_SECOND  # after an outage, older buffered audio
 
 # Live-verified 2026-12-04: Realtime rejects a language list ("exactly one locale is required"), although the
 # docs and REST accept one. Hinglish therefore uses hi-IN + codemix (Hindi in Devanagari, English in Latin).
+# "auto": Prisma v3.0 detects the language per utterance (live-verified 2026-12-12: English, Hindi and a
+# Hindi-English mix in one stream came back as [en-IN], [hi-IN], [hi-IN] with codemix keeping English Latin).
 LANGUAGES: dict[str, tuple[str, str]] = {
+    "auto": ("indic-auto", "codemix"),
     "en": ("en-IN", "transcribe"),
     "hi": ("hi-IN", "transcribe"),
     "hinglish": ("hi-IN", "codemix"),

@@ -26,7 +26,8 @@ Indicator visible before opening sources and throughout active capture, includin
 
 | Data | Online mode | Offline mode after Phase 2 | Storage / retention |
 |---|---|---|---|
-| Microphone + system audio | Raw normalized frames to approved STT over TLS | Local model only | Bounded volatile buffers; no raw audio file by default, clear on stop; any future diagnostic audio explicitly consented and deleted |
+| Microphone + system audio | Raw normalized frames to approved STT over TLS. Quiet computer audio is level-boosted in memory before sending (system source only, silence is not boosted) | Local model only | Bounded volatile buffers; no raw audio file by default, clear on stop; any future diagnostic audio explicitly consented and deleted |
+| Audio diagnostics | Local only: levels, Windows volume/mute and per-device meter readings, device names. Vinxa reads these Windows settings but never changes them | Same | Volatile UI state, never stored |
 | Speech activity cue / interim text | Gnani sends only "speech started/processing" signals, no partial text | Local generated partials (Phase 2) | Volatile UI/backend state, never stored |
 | Final transcript | STT returns text; text sent to Gnani Evon for notes | Local STT and local notes only | SQLite, until user deletes |
 | Notes/summary/actions | Gnani Evon returns structured notes | Local extractive/model if ready | SQLite, until user deletes |
