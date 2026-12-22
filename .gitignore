@@ -36,6 +36,10 @@ logs/
 exports/
 recordings/
 
+# Speaker benchmark: downloaded models, public test audio and results (never commit)
+bench/models/
+bench/data/
+bench/results/
 # OS / editor
 .DS_Store
 Thumbs.db
