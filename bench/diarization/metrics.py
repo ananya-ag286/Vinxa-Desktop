@@ -63,6 +63,8 @@ class Result:
     short_turn_attribution: float | None  # reference turns < 1.5 s
     short_turn_count: int
     mapping: dict = field(default_factory=dict)
+    labelled_precision: float = 0.0  # correct / reference speaker-time inside labelled phrases
+    coverage: float = 0.0            # reference speaker-time inside labelled phrases / all
 
 
 def evaluate(ref: list[tuple[float, float, str]], hyp: list[tuple[float, float, object]],
@@ -129,6 +131,8 @@ def evaluate(ref: list[tuple[float, float, str]], hyp: list[tuple[float, float, 
             merges += 1  # this speaker's speech mostly carries another speaker's label
 
     any_ref = R.any(axis=0)
+    labelled_any = H.any(axis=0) if len(labels) else np.zeros(n, dtype=bool)
+    labelled_ref_time = float(sum((R[r] & labelled_any).sum() for r in range(len(refs))))
     spk_time_unknown = sum((R[r] & U).sum() for r in range(len(refs)))
     spk_time_missed = sum((R[r] & ~covered).sum() for r in range(len(refs)))
 
@@ -152,6 +156,8 @@ def evaluate(ref: list[tuple[float, float, str]], hyp: list[tuple[float, float, 
         false_speakers=false_spk, merges=merges,
         short_turn_attribution=(st_c / st_t) if st_t else None, short_turn_count=st_n,
         mapping={refs[r]: str(labels[h]) for r, h in m_ref_to_hyp.items()},
+        labelled_precision=correct / labelled_ref_time if labelled_ref_time else 0.0,
+        coverage=labelled_ref_time / total_ref if total_ref else 0.0,
     )
 
 

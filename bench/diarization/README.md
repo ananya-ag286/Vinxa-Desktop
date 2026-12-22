@@ -32,6 +32,15 @@ Models, data and results are git-ignored and must never be committed.
 | `run_accuracy.py` | Tuning on dev data and evaluation on test data |
 | `run_perf.py` | Load time, latency, real-time paced CPU/memory, stop-time clustering |
 | `report.py`, `compare.py` | Tables |
+| `gnani_material.py` | Stage 2: fixed test clips for the live Gnani experiment (AMI excerpt with reference words, Hindi Common Voice conversation) |
+| `gnani_live.py` | Stage 2, **runs in the backend venv**: streams the clips through the real Vinxa Gnani adapter with an in-memory `x-min-silence-ms` override; hard 570 s budget guard with a ledger. Uses paid Gnani credits, owner approval required |
+| `gnani_analyze.py`, `gnani_diag.py` | Stage 2: phrase boundaries, mixed phrases, ceilings, attribution, latency, WER/CER, readability; coverage by speech level |
+| `run_v3.py`, `run_v3b.py` | Stage 2: calibrated v3 labeller (confidence margin, provisional speakers, refine-style stop correction), tuned on dev data only |
+| `run_calibration.py` | Stage 2: precision/coverage trade-off of an Unknown Speaker confidence gate, threshold chosen on dev |
+| `run_segmentation.py` | Stage 2: pyannote segmentation-3.0 for mixed-phrase, overlap and cleaner-unit detection |
+| `perf_v3.py` | Stage 2: CPU of the v3 labelling logic |
+
+Stage 2 also downloads the Common Voice Hindi **dev** split (speaker-disjoint from test, tuning only) and AMI IHM reference words for TS3003a (via the Hugging Face dataset viewer, CC-BY-4.0).
 
 ## Models (third-party, downloaded at run time, not redistributed)
 

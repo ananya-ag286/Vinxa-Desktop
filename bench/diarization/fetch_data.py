@@ -70,13 +70,13 @@ def librispeech(split: str, per_speaker: int, out: Path) -> None:
     manifest.write_text(json.dumps({str(k): v for k, v in picked.items()}, indent=1))
 
 
-def common_voice_hi(out: Path, min_clips: int = 15, per_speaker: int = 25) -> None:
+def common_voice_hi(out: Path, min_clips: int = 15, per_speaker: int = 25, split: str = "test") -> None:
     manifest = out / "manifest.json"
     if manifest.exists():
-        print("common voice hi: present")
+        print(f"common voice hi {split}: present")
         return
     out.mkdir(parents=True, exist_ok=True)
-    tsv = get(f"{CV}/transcript/hi/test.tsv").decode("utf-8")
+    tsv = get(f"{CV}/transcript/hi/{split}.tsv").decode("utf-8")
     rows = list(csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE))
     by_spk: dict[str, list] = defaultdict(list)
     for r in rows:
@@ -84,7 +84,7 @@ def common_voice_hi(out: Path, min_clips: int = 15, per_speaker: int = 25) -> No
     keep = {c: rs[:per_speaker] for c, rs in by_spk.items() if len(rs) >= min_clips}
     wanted = {r["path"]: (c, r) for c, rs in keep.items() for r in rs}
     print(f"common voice hi: {len(keep)} speakers with >= {min_clips} clips; downloading test tar")
-    tar_bytes = get(f"{CV}/audio/hi/test/hi_test_0.tar")
+    tar_bytes = get(f"{CV}/audio/hi/{split}/hi_{split}_0.tar")
     picked: dict[str, list] = defaultdict(list)
     ids = {c: f"cv{i:02d}" for i, c in enumerate(sorted(keep))}
     with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
@@ -123,6 +123,7 @@ def main() -> int:
     librispeech("test", 14, DATA / "librispeech_test")
     librispeech("validation", 6, DATA / "librispeech_dev")
     common_voice_hi(DATA / "cv_hi")
+    common_voice_hi(DATA / "cv_hi_dev", min_clips=10, split="dev")  # tuning only, speaker-disjoint from test
     ami(["ES2004a", "TS3003a"], DATA / "ami")
     ami(["IS1008a", "ES2011a"], DATA / "ami", split="dev")  # tuning only, never scored
     return 0

@@ -236,6 +236,154 @@ def label_session_v2(phrases: list[tuple[float, float]], wins: list[np.ndarray |
     return live, final, mixed
 
 
+# ---------------------------------------------------------------- v3: calibrated confidence + guarded correction
+#
+# Live: a unit joins a speaker only when it is clearly closer to that speaker than to any other
+# (similarity >= tau_assign AND margin over the runner-up >= margin; short units need more).
+# A new speaker is provisional until it has `confirm_s` of speech; provisional speech is shown as
+# Unknown Speaker. Stop: "refine" keeps the live speakers as the starting point, merges speakers
+# whose centroids are near-identical, re-assigns every unit with the same confidence rule, and
+# promotes clusters of unknown units only when they hold enough speech. Tests compare it with
+# v2's from-scratch re-clustering ("ahc").
+
+
+@dataclass
+class ParamsV3:
+    tau_assign: float = 0.45
+    margin: float = 0.05
+    short_s: float = 1.0          # units shorter than this need tau_short
+    tau_short: float = 0.55
+    tau_new: float = 0.35
+    new_min_s: float = 1.5
+    confirm_s: float = 3.0        # provisional speaker becomes visible after this much speech
+    max_speakers: int = 8
+    split_tau: float = 0.45
+    final_mode: str = "refine"    # refine | ahc
+    merge_tau: float = 0.70       # refine: merge speakers whose centroids are this similar
+    final_tau: float = 0.40       # refine: assignment threshold at stop
+    final_margin: float = 0.03
+    promote_s: float = 6.0        # refine: unknown-unit cluster needs this much speech to become a speaker
+    keep_min_s: float = 0.0       # refine: live speakers with less speech are dissolved and re-assigned
+    keep_frac: float = 1.0        # ... capped at this fraction of the session's labelled speech
+    final_theta: float = 0.45     # ahc mode
+    min_cluster_s: float = 8.0    # ahc mode
+
+
+class TrackerV3:
+    def __init__(self, p: ParamsV3):
+        self.p = p
+        self.sums: list[np.ndarray] = []
+        self.durs: list[float] = []
+
+    def _cents(self) -> np.ndarray:
+        return np.stack([s / np.linalg.norm(s) for s in self.sums])
+
+    def assign(self, emb: np.ndarray, dur: float) -> tuple[int | None, int | None]:
+        """Returns (cluster index or None, visible label or None)."""
+        p = self.p
+        if self.sums:
+            sims = self._cents() @ emb
+            order = np.argsort(-sims)
+            best = int(order[0])
+            second = float(sims[order[1]]) if len(order) > 1 else -1.0
+            need = p.tau_short if dur < p.short_s else p.tau_assign
+            if sims[best] >= need and sims[best] - second >= p.margin:
+                self.sums[best] = self.sums[best] + emb * min(dur, 10.0)
+                self.durs[best] += dur
+                return best, (best if self.durs[best] >= p.confirm_s else None)
+            if sims[best] >= p.tau_new or dur < p.new_min_s or len(self.sums) >= p.max_speakers:
+                return None, None
+        elif dur < p.new_min_s:
+            return None, None
+        self.sums.append(emb * min(dur, 10.0))
+        self.durs.append(dur)
+        k = len(self.sums) - 1
+        return k, (k if dur >= p.confirm_s else None)
+
+
+def _assign_conf(C: np.ndarray, e: np.ndarray, tau: float, margin: float) -> int | None:
+    sims = C @ e
+    order = np.argsort(-sims)
+    best = int(order[0])
+    second = float(sims[order[1]]) if len(order) > 1 else -1.0
+    return best if sims[best] >= tau and sims[best] - second >= margin else None
+
+
+def refine(units: list[tuple[np.ndarray, float]], live_cluster: list[int | None], p: ParamsV3) -> list[int | None]:
+    if not units:
+        return []
+    E = np.stack([u for u, _ in units]); D = np.array([d for _, d in units])
+    groups: dict[int, list[int]] = {}
+    for i, c in enumerate(live_cluster):
+        if c is not None:
+            groups.setdefault(c, []).append(i)
+    # keep threshold scales with session length so short sessions keep their speakers
+    keep = max(p.confirm_s, min(p.keep_min_s, p.keep_frac * float(D.sum())))
+    cents = [_norm(sum(E[i] * min(D[i], 10.0) for i in idx)) for c, idx in groups.items() if D[idx].sum() >= keep]
+    if not cents and groups:  # never drop every speaker: keep the largest
+        idx = max(groups.values(), key=lambda v: D[v].sum())
+        cents = [_norm(sum(E[i] * min(D[i], 10.0) for i in idx))]
+    # promote clusters of unassigned units
+    un = [i for i, c in enumerate(live_cluster) if c is None and D[i] >= 1.0]
+    if len(un) >= 2:
+        lab = average_linkage(E[un], 1 - p.tau_assign, p.max_speakers)
+        for k in set(lab):
+            idx = [un[j] for j in range(len(un)) if lab[j] == k]
+            if D[idx].sum() >= p.promote_s:
+                c = _norm(sum(E[i] * min(D[i], 10.0) for i in idx))
+                if not cents or float(np.max(np.stack(cents) @ c)) < p.merge_tau:
+                    cents.append(c)
+    if not cents:
+        return [None] * len(units)
+    # merge near-identical speakers
+    merged = True
+    while merged and len(cents) > 1:
+        merged = False
+        C = np.stack(cents); S = C @ C.T; np.fill_diagonal(S, -1)
+        i, j = np.unravel_index(int(np.argmax(S)), S.shape)
+        if S[i, j] >= p.merge_tau:
+            cents[i] = _norm(cents[i] + cents[j]); cents.pop(j); merged = True
+    out: list[int | None] = [None] * len(units)
+    for _ in range(3):  # k-means style refinement with the confidence rule
+        C = np.stack(cents)
+        out = [_assign_conf(C, E[i], p.final_tau if D[i] >= p.short_s else max(p.final_tau, p.tau_short), p.final_margin)
+               for i in range(len(units))]
+        new = []
+        for k in range(len(cents)):
+            idx = [i for i, o in enumerate(out) if o == k]
+            new.append(_norm(sum(E[i] * min(D[i], 10.0) for i in idx)) if idx else cents[k])
+        cents = new
+    return out
+
+
+def label_session_v3(phrases: list[tuple[float, float]], wins: list[np.ndarray | None], p: ParamsV3,
+                     units: list[list[tuple[np.ndarray, float]]] | None = None):
+    """Return (live labels, final labels, mixed flags). `units` overrides the window split."""
+    tr = TrackerV3(p)
+    durs = [e - s for s, e in phrases]
+    phrase_units = units if units is not None else [units_for(W, d, p.split_tau) for W, d in zip(wins, durs)]
+    live, flat_units, flat_live, owner = [], [], [], []
+    for k, us in enumerate(phrase_units):
+        vis = None
+        for emb, d in us:
+            c, v = tr.assign(emb, d)
+            flat_units.append((emb, d)); flat_live.append(c); owner.append(k)
+            if vis is None:
+                vis = v
+        live.append(vis)
+    if p.final_mode == "ahc":
+        pp = Params(final_theta=p.final_theta, min_cluster_s=p.min_cluster_s, max_speakers=p.max_speakers,
+                    final_tau_short=p.tau_short)
+        flat_final = final_relabel([u for u, _ in flat_units], [d for _, d in flat_units], pp)
+    else:
+        flat_final = refine(flat_units, flat_live, p)
+    final: list[int | None] = [None] * len(phrases)
+    for k, lab in zip(owner, flat_final):
+        if final[k] is None:
+            final[k] = lab
+    return live, final, [len(us) > 1 for us in phrase_units]
+
+
 def embed_phrases(embedder: Embedder, audio: np.ndarray, phrases: list[tuple[float, float]],
                   p: Params) -> tuple[list[np.ndarray | None], list[float]]:
     embs, times = [], []
