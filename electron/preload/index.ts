@@ -36,6 +36,16 @@ const bridge: VinxaBridge = {
   consentPainted: (openId) => call(IPC.consentPainted, openId),
   getCachedDevices: () => call(IPC.getCachedDevices),
   setOverlayCollapsed: (collapsed) => call(IPC.setOverlayCollapsed, collapsed),
+  setConsentTall: (tall) => call(IPC.setConsentTall, tall),
+  getSpeakerInfo: () => call(IPC.getSpeakerInfo),
+  downloadSpeakerModel: (expectedBytes) => call(IPC.downloadSpeakerModel, expectedBytes),
+  cancelSpeakerModelDownload: () => call(IPC.cancelSpeakerModelDownload),
+  removeSpeakerModel: () => call(IPC.removeSpeakerModel),
+  listSessionSpeakers: (id) => call(IPC.listSessionSpeakers, id),
+  renameSpeaker: (id, key, name) => call(IPC.renameSpeaker, id, key, name),
+  mergeSpeakers: (id, source, target) => call(IPC.mergeSpeakers, id, source, target),
+  reassignSegment: (id, segmentId, key) => call(IPC.reassignSegment, id, segmentId, key),
+  undoSpeakerEdit: (id) => call(IPC.undoSpeakerEdit, id),
   onPush: (listener) => {
     const handler = (_e: IpcRendererEvent, msg: MainPush) => listener(msg);
     ipcRenderer.on(IPC.push, handler);

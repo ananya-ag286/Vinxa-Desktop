@@ -29,13 +29,15 @@ from .audio.capture import DeviceProvider, WasapiDeviceProvider, WavReplayDevice
 from .config import Config, load_config
 from .errors import ApiError, not_found
 from .events import EventHub
-from .models import (ConsentRequest, EmptyBody, RenameRequest, RestartAudioRequest, SessionCommand, SettingsPatch,
+from .models import (ConsentRequest, EmptyBody, ModelDownloadRequest, RenameRequest, RestartAudioRequest,
+                     SegmentSpeakerRequest, SessionCommand, SettingsPatch, SpeakerMergeRequest, SpeakerRenameRequest,
                      StartRequest)
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
 from .recording.orchestrator import NOTICE_VERSION, Orchestrator
 from .services.export import suggested_filename, to_markdown
-from .speakers import SpeakerService
+from .devmock import MockSttProvider
+from .speakers import ModelError, ModelManager, SpeakerService
 from .storage.repository import Repository, utc_now
 from .transcription.base import SttProvider
 from .transcription.gnani import LANGUAGES, GnaniProvider
@@ -79,6 +81,9 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
         devices: DeviceProvider = WavReplayDeviceProvider(config.dev_replay_mic, config.dev_replay_system)
     else:
         devices = WasapiDeviceProvider()
+    if dev and config.replay_enabled and config.dev_mock_stt:
+        # Developer UI smoke runs: scripted placeholder phrases, no Gnani and no notes provider, so no credits.
+        return devices, MockSttProvider(), None
     stt = GnaniProvider(config.gnani_api_key, config.gnani_model) if config.gnani_api_key else None
     notes = (OpenAICompatibleProvider(config.notes_base_url, config.notes_api_key, config.notes_model,
                                       config.notes_provider_name, config.notes_response_format,
@@ -94,7 +99,31 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     notes = NotesService(repo, hub, notes_provider)
     orch = Orchestrator(repo, hub, devices, stt, on_session_saved=notes.enqueue,
                         notes_provider_name=notes_provider.name if notes_provider else None, speakers=speakers)
-    speakers_available = bool(speakers and speakers.experimental)
+    manager = speakers.manager if speakers else None
+    if manager is not None:  # the model can never be removed while a recording is using it
+        manager.bind(in_use=orch.speakers_in_use, on_removed=speakers.reset_engine)
+
+    def speakers_available() -> bool:
+        return bool(speakers and speakers.available)
+
+    def speakers_status() -> dict:
+        """Everything the UI needs to show: the optional component, the model download, the saved preference."""
+        problem = speakers.unavailable() if speakers else ("SPEAKERS_UNAVAILABLE", "Speaker identification is not available in this version.")
+        model = manager.status() if manager is not None else None
+        return {
+            "experimental": True,
+            "supported": bool(speakers and speakers.experimental),
+            "dependency_installed": bool(speakers and speakers.dependency_installed),
+            "model": model,
+            "available": problem is None,
+            "unavailable_code": problem[0] if problem else None,
+            "unavailable_reason": problem[1] if problem else None,
+            "enabled": bool(repo.get_settings().get("speaker_separation")) and problem is None,
+        }
+
+    def speakers_problem() -> tuple[str, str]:
+        return speakers.unavailable() if speakers and speakers.unavailable() else (
+            "SPEAKERS_UNAVAILABLE", "Speaker identification is not available in this version.")
 
     def recover() -> None:
         for s in repo.sessions_with_status(("recording", "paused")):
@@ -165,8 +194,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
                                  "word_timestamps": bool(caps and caps.word_timestamps)},
                 "notes_provider": notes_provider.name if notes_provider else None,
                 "notice_version": NOTICE_VERSION, "replay_mode": devices.is_replay, "issues": issues,
-                "speaker_separation": {"experimental": True, "available": speakers_available,
-                                       "model_installed": bool(speakers and speakers.model_installed)}}
+                "speaker_separation": speakers_status()}
 
     @app.get(f"{api}/devices")
     async def list_devices():
@@ -186,8 +214,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         if not s.get("language_manual"):
             s["language"] = "auto"
         s["language_manual"] = bool(s.get("language_manual"))
-        # Experimental speaker separation is effective only in builds started with the developer flag.
-        s["speaker_separation"] = bool(s.get("speaker_separation")) and speakers_available
+        # The saved preference is only effective while the component and the verified model are present.
+        s["speaker_separation"] = bool(s.get("speaker_separation")) and speakers_available()
         return s
 
     @app.get(f"{api}/settings")
@@ -202,8 +230,9 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             raise ApiError(409, "RECORDING_ACTIVE", "Settings cannot change while recording.")
         if patch.get("language") == "auto":
             patch["language_manual"] = False
-        if patch.get("speaker_separation") and not speakers_available:
-            raise ApiError(409, "SPEAKERS_UNAVAILABLE", "Speaker separation is not available in this version.")
+        if patch.get("speaker_separation") and not speakers_available():
+            code, message = speakers_problem()
+            raise ApiError(409, code, message)  # can only be turned on after the component and the model are verified
         repo.set_settings(patch)
         return settings_view()
 
@@ -317,6 +346,82 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         hub.emit("session.deleted", session_id, {"id": session_id})
         return Response(status_code=204)
 
+    # ---- experimental speaker identification: model management (Step B) ----
+    def _need_manager():
+        if manager is None:
+            raise ApiError(409, "SPEAKERS_UNAVAILABLE", "Speaker identification is not available in this version.")
+        return manager
+
+    def _model_error(exc: ModelError) -> ApiError:
+        return ApiError(exc.status, exc.code, exc.message)
+
+    @app.get(f"{api}/speakers")
+    async def speakers_info():
+        return speakers_status()
+
+    @app.post(f"{api}/speakers/model/download")
+    async def speaker_model_download(body: ModelDownloadRequest):
+        m = _need_manager()
+        if not body.confirmed:
+            raise ApiError(400, "CONFIRMATION_REQUIRED", "Confirm the download first.")
+        if body.expected_bytes != m.size:
+            raise ApiError(409, "MODEL_CHANGED", "The model size changed. Review the download details again.")
+        await asyncio.to_thread(m.start_download)
+        return speakers_status()
+
+    @app.post(f"{api}/speakers/model/cancel")
+    async def speaker_model_cancel(_body: EmptyBody = Body(default_factory=EmptyBody)):
+        await asyncio.to_thread(_need_manager().cancel)
+        return speakers_status()
+
+    @app.delete(f"{api}/speakers/model")
+    async def speaker_model_remove():
+        m = _need_manager()
+        try:
+            await asyncio.to_thread(m.remove)
+        except ModelError as exc:
+            raise _model_error(exc) from None
+        repo.set_settings({"speaker_separation": False})  # nothing to run without the model
+        return speakers_status()
+
+    # ---- saved-session speaker management (Step C) ----
+    def _speaker_payload(session_id: str) -> dict:
+        return {"items": [s.model_dump() for s in repo.speaker_summaries(session_id)],
+                "undo": {"available": repo.last_speaker_edit(session_id) is not None,
+                         "summary": repo.last_speaker_edit(session_id)}}
+
+    def _after_speaker_edit(session_id: str, summary: str | None = None) -> dict:
+        repo.rebuild_search(session_id)  # search and exports use the current names
+        s = repo.get_session(session_id)
+        if s is not None:
+            hub.emit("session.updated", session_id, {"session": s.model_dump()})
+        return {**_speaker_payload(session_id), "summary": summary}
+
+    @app.get(f"{api}/sessions/{{session_id}}/speakers")
+    async def session_speakers(session_id: str):
+        _session_or_404(session_id)
+        return _speaker_payload(session_id)
+
+    @app.patch(f"{api}/sessions/{{session_id}}/speakers/{{speaker_key}}")
+    async def rename_speaker(session_id: str, speaker_key: str, body: SpeakerRenameRequest):
+        _require_saved(session_id)
+        return _after_speaker_edit(session_id, repo.rename_speaker(session_id, speaker_key, body.display_name))
+
+    @app.post(f"{api}/sessions/{{session_id}}/speakers/merge")
+    async def merge_speakers(session_id: str, body: SpeakerMergeRequest):
+        _require_saved(session_id)
+        return _after_speaker_edit(session_id, repo.merge_speakers(session_id, body.source_key, body.target_key))
+
+    @app.post(f"{api}/sessions/{{session_id}}/speakers/undo")
+    async def undo_speaker(session_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
+        _require_saved(session_id)
+        return _after_speaker_edit(session_id, repo.undo_speaker_edit(session_id))
+
+    @app.post(f"{api}/sessions/{{session_id}}/segments/{{segment_id}}/speaker")
+    async def reassign_segment(session_id: str, segment_id: str, body: SegmentSpeakerRequest):
+        _require_saved(session_id)
+        return _after_speaker_edit(session_id, repo.reassign_segment(session_id, segment_id, body.speaker_key))
+
     @app.websocket(f"{api}/events")
     async def events(ws: WebSocket):
         await ws.accept()
@@ -397,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(3)
     devices, stt, notes_provider = build_providers(config, args.dev)
     repo = Repository(config.data_dir / "vinxa.db")
-    speakers = SpeakerService(config.speaker_model_path, config.speakers_experimental)
+    speakers = SpeakerService(manager=ModelManager(config.speaker_models_dir))
     app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token,
                      speakers=speakers)
 

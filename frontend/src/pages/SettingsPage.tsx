@@ -1,6 +1,7 @@
 import { FolderOpen, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type OverlayPrefs, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { SpeakerSettingsCard } from "../components/SpeakerSettingsCard";
 import { Badge, Banner, Button, Card, Kbd, SectionTitle, Select, Spinner } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { useLive } from "../state/LiveProvider";
@@ -103,6 +104,7 @@ export function SettingsPage() {
       </Card>
 
       <LanguageCard />
+      <SpeakerSettingsCard />
 
       <Card>
         <div className="border-b border-line px-5 pt-4"><SectionTitle>Caption window</SectionTitle></div>

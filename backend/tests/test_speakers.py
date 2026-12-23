@@ -17,7 +17,16 @@ from app.speakers.separator import BUFFER_S, MAX_WINDOWS, SR
 from app.storage.repository import MIGRATIONS, Repository
 from tests.conftest import wait_for
 from tests.fakes import FakeSpeakerEngine, ScriptedSttProvider
-from tests.test_api import consent, state
+from tests.test_api import MIC, SYS, state
+
+
+def consent(client, speakers=False):
+    body = {"accepted": True, "notice_version": "1", "mode": "online", "mic_device_id": MIC, "system_device_id": SYS}
+    if speakers:
+        body |= {"speaker_separation": True, "speaker_notice_version": "1"}
+    r = client.post("/api/v1/consent", json=body)
+    assert r.status_code == 201, r.text
+    return r.json()["receipt_id"]
 
 LINE_S = 3.0
 A, B, C = 3000, 6000, 9000  # synthetic voices
@@ -38,8 +47,8 @@ def enable(client):
     assert r.status_code == 200 and r.json()["speaker_separation"] is True, r.text
 
 
-def start(client):
-    rid = consent(client)
+def start(client, speakers=True):
+    rid = consent(client, speakers=speakers)
     r = client.post("/api/v1/recording/start", json={"receipt_id": rid, "mode": "online", "mic_device_id": "mic:Fake Mic",
                                                      "system_device_id": "system:Fake Speakers", "language": "auto"})
     assert r.status_code == 200, r.text
@@ -62,6 +71,7 @@ class SessionClock:
 def clocked(client) -> SessionClock:
     clk = SessionClock()
     client.app.state.orch.clock = clk
+    clk.orch = client.app.state.orch
     return clk
 
 
@@ -70,9 +80,14 @@ def play(devices, voices, seconds=LINE_S, clk=None):
         parts = v if isinstance(v, tuple) else ((v, seconds),)
         for part, dur in parts:
             if clk is not None:
-                clk.extra += dur
                 devices.captures["mic"].push(dur, value=0)  # keep the mic 'alive' for the stall watchdog
+            sp = clk.orch.active.speakers if clk is not None else None
+            before = sp._written if sp is not None else 0
             devices.captures["system"].push(dur, value=part)
+            if clk is not None:
+                if sp is not None:  # the loop must have placed this chunk before the clock moves on
+                    wait_for(lambda: sp._written >= before + int(dur * SR), timeout=3)
+                clk.extra += dur  # capture is real time: the next chunk arrives `dur` later
 
 
 def remote(repo, sid):
@@ -90,7 +105,7 @@ def test_disabled_by_default_and_normal_sessions_unchanged(harness):
     stt = ScriptedSttProvider(script={"mic": [("hello", None)], "system": [("hi there", 0)]})
     client, devices, stt, _, repo = harness(stt=stt, speakers=svc)
     assert client.get("/api/v1/settings").json()["speaker_separation"] is False
-    sid = start(client)
+    sid = start(client, speakers=False)
     devices.push_all(0.6)
     wait_for(lambda: len(repo.list_segments(sid)[0]) == 2)
     segs = {s.source: s for s in repo.list_segments(sid)[0]}
@@ -101,7 +116,7 @@ def test_disabled_by_default_and_normal_sessions_unchanged(harness):
     stop(client, sid)
 
 
-def test_setting_refused_without_experimental_build(harness):
+def test_setting_refused_when_feature_unavailable(harness):
     svc, _ = service(experimental=False)
     client, *_ = harness(speakers=svc)
     r = client.patch("/api/v1/settings", json={"speaker_separation": True})
@@ -259,7 +274,7 @@ def test_missing_or_corrupted_model_falls_back_to_normal_session(harness, tmp_pa
     bad.write_bytes(b"not a model" * 1000)
     with pytest.raises(EngineUnavailable):
         load_campplus_engine(bad)
-    svc = SpeakerService(bad, True)  # real loader: checksum fails
+    svc = SpeakerService(bad, True, dependency_check=lambda: True)  # real loader: checksum fails
     client, devices, stt, _, repo = harness(stt=ScriptedSttProvider(script={"mic": [], "system": [("x", 0)]}), speakers=svc)
     enable(client)
     with client.websocket_connect("/api/v1/events") as ws:
@@ -387,8 +402,9 @@ def test_v1_database_migrates_without_losing_data(tmp_path, monkeypatch):
     assert (seg.text, seg.speaker, seg.speaker_key, seg.speaker_change, seg.speaker_locked) == \
         ("old text", "Remote", None, False, False)
     assert new.get_session("s1").speaker_separation is False and new.list_speakers("s1") == []
+    assert new.get_session("s1").speaker_consent_version is None and new.last_speaker_edit("s1") is None
     versions = [v for (v,) in new._conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3]
     new.close()
 
 

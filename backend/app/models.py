@@ -85,6 +85,7 @@ class Session(BaseModel):
     notes_provider: str | None
     segment_count: int = 0
     speaker_separation: bool = False  # experimental speaker separation was used for this session
+    speaker_consent_version: str | None = None  # feature-specific consent notice the user accepted for it
 
 
 class EvidenceStatement(BaseModel):
@@ -131,12 +132,47 @@ class Snapshot(BaseModel):
 
 # ---- request bodies ----
 
+class SpeakerSummary(BaseModel):
+    """One speaker of a saved session with how much it spoke. No voice data."""
+    speaker_key: str
+    label: str
+    display_name: str | None = None
+    name_confirmed: bool = False
+    color_index: int | None = None
+    first_ms: int = 0
+    segment_count: int = 0
+    speech_ms: int = 0
+    editable: bool = True          # False for the Unknown Speaker / plain Remote buckets
+
+
+class ModelDownloadRequest(Strict):
+    confirmed: bool
+    expected_bytes: int
+
+
+class SpeakerRenameRequest(Strict):
+    display_name: str | None = Field(default=None, max_length=60)
+
+
+class SpeakerMergeRequest(Strict):
+    source_key: str = Field(min_length=1, max_length=20)
+    target_key: str = Field(min_length=1, max_length=20)
+
+
+class SegmentSpeakerRequest(Strict):
+    speaker_key: str = Field(min_length=1, max_length=20)
+
+
 class ConsentRequest(Strict):
     accepted: Literal[True]
     notice_version: str = Field(min_length=1, max_length=16)
     mode: Mode
     mic_device_id: str = Field(min_length=1, max_length=300)
     system_device_id: str = Field(min_length=1, max_length=300)
+    # Feature-specific consent for experimental speaker identification, separate from recording consent.
+    # `speaker_separation: true` is only valid together with the speaker notice version the user saw.
+    speaker_separation: bool = False
+    speaker_notice_version: str | None = Field(default=None, max_length=16)
 
 
 class StartRequest(Strict):

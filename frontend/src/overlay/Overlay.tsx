@@ -1,9 +1,10 @@
-import { ChevronsUpDown, CircleStop, EyeOff, GripHorizontal, LayoutDashboard, Minus, Pause, Play } from "lucide-react";
+import { ArrowLeftRight, ChevronsUpDown, CircleStop, EyeOff, GripHorizontal, LayoutDashboard, Minus, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { RecordingIndicator } from "../components/status";
 import { cx } from "../components/ui";
 import { bridge, call, errorMessage, getBridge } from "../lib/bridge";
 import { clock } from "../lib/format";
+import { CHANGE_HINT, speakerColor } from "../lib/speakers";
 import { captionStatus, recentLines, type CaptionStatus } from "../state/live";
 
 const STATUS_LABEL: Record<CaptionStatus, string> = {
@@ -82,6 +83,11 @@ export function Overlay() {
           <OverlayButton label="Hide captions (keeps recording)" onClick={act(() => call(bridge().hideCaptions()))}><EyeOff size={14} /></OverlayButton>
         </div>
       </div>
+      {live.speakerNotice && !collapsed && (
+        <p className="shrink-0 border-b border-night-line px-4 py-1 text-[11.5px] text-[#f2b45a]" role="status">
+          Speaker names are unavailable; showing Remote. {live.speakerNotice.message}
+        </p>
+      )}
       <div ref={scroller} className={cx("min-h-0 flex-1 overflow-y-auto px-4 py-2.5", collapsed && "hidden")} aria-live="polite"
         style={{ fontSize: overlayPrefs.fontSize, lineHeight: 1.4 }}>
         {error ? (
@@ -92,8 +98,15 @@ export function Overlay() {
           <div className="space-y-1">
             {lines.map((s, i) => (
               <p key={s.id} className={cx("transition-opacity", i < lines.length - 3 && "opacity-55")}>
-                <span className={cx("mr-2 font-semibold", s.source === "mic" ? "text-[#9fb2ff]" : "text-[#d4d4d8]")}
-                  style={{ fontSize: "0.72em" }}>{s.speaker}</span>
+                <span className={cx("mr-2 font-semibold", s.source === "mic" ? "text-[#9fb2ff]" : "text-[#d4d4d8]",
+                  s.speaker_key === "unknown" && "italic text-[#a1a1a8]")}
+                  style={{ fontSize: "0.72em", color: s.source === "system" ? speakerColor(s.speaker_key, "dark") : undefined }}>{s.speaker}</span>
+                {s.speaker_change && (
+                  <span className="mr-2 inline-flex align-middle text-[#a1a1a8]" title={CHANGE_HINT}>
+                    <ArrowLeftRight size={11} aria-hidden />
+                    <span className="sr-only">{CHANGE_HINT}</span>
+                  </span>
+                )}
                 <span lang={s.language_detected?.startsWith("hi") ? "hi" : undefined}>{s.text}</span>
               </p>
             ))}

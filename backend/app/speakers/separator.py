@@ -346,21 +346,61 @@ class SessionSpeakers:
 
 
 class SpeakerService:
-    """Creates SessionSpeakers for experimental sessions; loads the engine once, lazily."""
+    """Availability and engine lifecycle for experimental speaker separation.
 
-    def __init__(self, model_path: Path | None, experimental: bool,
-                 engine_factory: Callable[[], SpeakerEngine] | None = None) -> None:
-        self.model_path = model_path
+    The feature is *available* only when (1) this build includes it (`experimental`), (2) the optional
+    sherpa-onnx component is importable and (3) the approved model file is installed and verified.
+    Being available never starts anything by itself: a session also needs the saved user setting and
+    that session's own consent receipt (checked by the orchestrator).
+    """
+
+    def __init__(self, model_path: Path | None = None, experimental: bool = True,
+                 engine_factory: Callable[[], SpeakerEngine] | None = None, manager=None,
+                 dependency_check: Callable[[], bool] | None = None) -> None:
+        self.manager = manager
+        self.model_path = model_path if model_path is not None else (manager.path if manager else None)
         self.experimental = experimental
+        self._injected = engine_factory is not None  # tests: fake engine, no component or model needed
         self._factory = engine_factory or (lambda: load_campplus_engine(self.model_path))
+        self._dependency_check = dependency_check
         self._engine: SpeakerEngine | None = None
         self._lock = threading.Lock()
         self.last_error: str | None = None
 
+    # ---- availability (cheap; safe to call from the event loop)
+    @property
+    def dependency_installed(self) -> bool:
+        if self._dependency_check is not None:
+            return bool(self._dependency_check())
+        if self._injected:
+            return True
+        import importlib.util
+        return importlib.util.find_spec("sherpa_onnx") is not None
+
     @property
     def model_installed(self) -> bool:
+        if self.manager is not None:
+            return self.manager.verified()  # size + SHA-256 of the file the user downloaded
+        if self._injected:
+            return True
         return self.model_path is not None and self.model_path.is_file()
 
+    def unavailable(self) -> tuple[str, str] | None:
+        """(error code, user-facing message) if the feature cannot be used right now, else None."""
+        if not self.experimental:
+            return "SPEAKERS_UNAVAILABLE", "Speaker identification is not available in this version."
+        if not self.dependency_installed:
+            return "SPEAKER_DEPENDENCY_MISSING", ("The speaker component (sherpa-onnx) is not installed in this copy of Vinxa. "
+                                                  "Normal recording is not affected.")
+        if not self.model_installed:
+            return "SPEAKER_MODEL_MISSING", "Download the speaker model in Settings first."
+        return None
+
+    @property
+    def available(self) -> bool:
+        return self.unavailable() is None
+
+    # ---- engine
     def engine(self) -> SpeakerEngine:
         """Blocking (first call loads and verifies the model): call off the event loop."""
         with self._lock:
@@ -372,6 +412,11 @@ class SpeakerService:
                     self.last_error = str(exc)
                     raise
             return self._engine
+
+    def reset_engine(self) -> None:
+        """Drop the loaded engine (before the model file is removed)."""
+        with self._lock:
+            self._engine = None
 
     def create_session(self, on_labelled: Callable[[str, LabelResult], None] | None = None) -> SessionSpeakers:
         return SessionSpeakers(self.engine(), on_labelled=on_labelled)

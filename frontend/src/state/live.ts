@@ -21,6 +21,8 @@ export interface LiveState {
   appError: string | null;
   diagnostics: AudioDiagnostics | null;
   recovery: { status: RecoveryStatus; message: string | null } | null;
+  /** Experimental speaker identification fell back to plain Remote labels for this session. */
+  speakerNotice: { sessionId: string; message: string } | null;
 }
 
 export const initialLive: LiveState = {
@@ -40,6 +42,7 @@ export const initialLive: LiveState = {
   appError: null,
   diagnostics: null,
   recovery: null,
+  speakerNotice: null,
 };
 
 export type LiveAction =
@@ -114,6 +117,8 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
         finals: newSession ? [] : s.finals,
         diagnostics: newSession || state === "idle" ? null : s.diagnostics,
         recovery: newSession || state === "idle" ? null : s.recovery,
+        // The notice can arrive just before the state event that announces its session.
+        speakerNotice: s.speakerNotice && session && s.speakerNotice.sessionId === session.id ? s.speakerNotice : null,
         activity: state === "recording" ? s.activity : IDLE_ACTIVITY,
         levels: state === "recording" ? s.levels : { mic: 0, system: 0 },
         interims: state === "recording" ? s.interims : {},
@@ -142,6 +147,22 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
       const interims = { ...s.interims };
       delete interims[`${seg.source}:${seg.stream_epoch}`];
       return { ...base, finals: insertFinal(s.finals, seg), interims, activity: { ...s.activity, [seg.source]: "idle" } };
+    }
+    case "segment.speaker_updated": {
+      // A late label for an existing caption: update in place (same id, same position), never add a line.
+      if (ev.session_id !== s.session?.id) return base;
+      const id = String(p.segment_id ?? "");
+      const idx = s.finals.findIndex((f) => f.id === id);
+      if (idx < 0) return base;
+      const finals = s.finals.slice();
+      finals[idx] = { ...finals[idx]!, speaker: String(p.speaker ?? finals[idx]!.speaker), speaker_key: String(p.speaker_key ?? ""),
+        speaker_change: p.speaker_change === true };
+      return { ...base, finals };
+    }
+    case "speakers.status": {
+      if (!ev.session_id) return base;
+      return { ...base, speakerNotice: p.state === "unavailable"
+        ? { sessionId: ev.session_id, message: String(p.message ?? "Speaker identification is unavailable.") } : null };
     }
     case "transcript.clear_interims":
       return { ...base, interims: {}, activity: IDLE_ACTIVITY };

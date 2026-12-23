@@ -7,7 +7,7 @@ import { writeFile } from "node:fs/promises";
 import { join, normalize, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  IPC, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
+  IPC, SPEAKER_NOTICE_VERSION, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
   type ShortcutStatus, type Snapshot, type CachedDevices, type DeviceList, type Latency,
 } from "../shared/contract";
 import { Backend, BackendError } from "./backend";
@@ -212,7 +212,7 @@ function requestStartFromAnywhere() {
   consentOpen = true;
   consentOpenId += 1;
   consentOpenedAt = performance.now();
-  placeConsentWindow(win);
+  placeConsentWindow(win, consentTall);
   push({ kind: "consent-open", openId: consentOpenId }, [win]);
   win.setAlwaysOnTop(true, "floating"); // in front when it appears; dropped on blur so it never obstructs
   win.show();
@@ -220,6 +220,7 @@ function requestStartFromAnywhere() {
   void refreshDevices(); // background: the popup renders cached devices immediately
 }
 
+let consentTall = false;
 function closeConsent() {
   consentOpen = false;
   if (consentWin && !consentWin.isDestroyed()) {
@@ -490,6 +491,25 @@ function registerIpc() {
     setOverlayCollapsed(collapsed === true);
     return null;
   });
+  handle(IPC.setConsentTall, (tall) => {
+    consentTall = tall === true;
+    if (consentOpen && consentWin && !consentWin.isDestroyed()) placeConsentWindow(consentWin, consentTall);
+    return null;
+  });
+  handle(IPC.getSpeakerInfo, () => backend.request("GET", "/speakers"));
+  handle(IPC.downloadSpeakerModel, (bytes) =>
+    backend.request("POST", "/speakers/model/download", { confirmed: true, expected_bytes: v.modelBytes(bytes) }));
+  handle(IPC.cancelSpeakerModelDownload, () => backend.request("POST", "/speakers/model/cancel", {}));
+  handle(IPC.removeSpeakerModel, () => backend.request("DELETE", "/speakers/model"));
+  handle(IPC.listSessionSpeakers, (id) => backend.request("GET", `/sessions/${v.sessionId(id)}/speakers`));
+  handle(IPC.renameSpeaker, (id, key, name) =>
+    backend.request("PATCH", `/sessions/${v.sessionId(id)}/speakers/${v.speakerKey(key)}`, { display_name: v.speakerName(name) }));
+  handle(IPC.mergeSpeakers, (id, source, target) =>
+    backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/merge`, { source_key: v.speakerKey(source), target_key: v.speakerKey(target) }));
+  handle(IPC.reassignSegment, (id, seg, key) =>
+    backend.request("POST", `/sessions/${v.sessionId(id)}/segments/${v.segmentId(seg)}/speaker`,
+      { speaker_key: v.speakerKey(key, { unknown: true, fresh: true }) }));
+  handle(IPC.undoSpeakerEdit, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/undo`, {}));
   handle(IPC.getSettings, () => backend.request("GET", "/settings"));
   handle(IPC.updateSettings, (patch) => backend.request("PATCH", "/settings", v.settingsPatch(patch)));
   handle(IPC.getSnapshot, async () => {
@@ -502,6 +522,7 @@ function registerIpc() {
     // single-use receipt bound to the selected devices is created immediately before start.
     const receipt = await backend.request<{ receipt_id: string }>("POST", "/consent", {
       accepted: true, notice_version: "1", mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
+      ...(req.speaker_separation ? { speaker_separation: true, speaker_notice_version: SPEAKER_NOTICE_VERSION } : {}),
     });
     captionsWanted = true;
     const tStart = performance.now();
@@ -737,8 +758,13 @@ app.whenReady().then(async () => {
   push({ kind: "app-status", status: appStatus() });
 
   if (SMOKE_DIR && backend.status === "ready") {
-    const { runSmoke } = await import("./smoke");
-    const ok = await runSmoke({
+    const speakersScenario = process.env.VINXA_SMOKE_SCENARIO === "speakers";
+    const run = speakersScenario ? (await import("./smoke-speakers")).runSpeakersSmoke : (await import("./smoke")).runSmoke;
+    const ok = await run({
+      navigate: (to, sessionId) => {
+        showMain();
+        push({ kind: "navigate", to, ...(sessionId ? { sessionId } : {}) }, [mainWin!]);
+      },
       dir: SMOKE_DIR,
       appRoot: APP_ROOT,
       userData: app.getPath("userData"),

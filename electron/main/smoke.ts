@@ -19,6 +19,7 @@ export interface SmokeDeps {
   shortcuts: () => ShortcutStatus[];
   latency: () => Latency;
   log: (line: string) => void;
+  navigate: (to: "record" | "library" | "settings", sessionId?: string) => void;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

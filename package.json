@@ -21,7 +21,8 @@
     "test:backend": "cd backend && .venv\\Scripts\\python.exe -m pytest -q",
     "test:all": "npm run typecheck && npm run lint && npm test && npm run test:backend && npm run build",
     "icons": "node scripts/gen-icons.mjs",
-    "smoke:live": "node scripts/smoke.mjs"
+    "smoke:live": "node scripts/smoke.mjs",
+    "smoke:speakers": "node scripts/smoke-speakers.mjs"
   },
   "dependencies": {
     "ws": "8.23.1"

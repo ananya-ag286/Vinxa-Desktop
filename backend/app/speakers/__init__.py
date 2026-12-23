@@ -6,7 +6,8 @@ session and are released on stop, failure and shutdown. Nothing here writes audi
 disk, logs, the database or any network service.
 """
 from .engine import EngineUnavailable, SpeakerEngine, load_campplus_engine
+from .model_manager import ModelError, ModelManager
 from .separator import LabelResult, SessionSpeakers, SpeakerService
 
-__all__ = ["EngineUnavailable", "LabelResult", "SessionSpeakers", "SpeakerEngine", "SpeakerService",
-           "load_campplus_engine"]
+__all__ = ["EngineUnavailable", "LabelResult", "ModelError", "ModelManager", "SessionSpeakers", "SpeakerEngine",
+           "SpeakerService", "load_campplus_engine"]

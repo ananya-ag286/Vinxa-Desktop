@@ -82,12 +82,13 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
   const sysDevice = list.find((d) => d.id === system);
   const canStart = !!readiness?.online_ready && !!micDevice && !!sysDevice && live.state === "idle";
 
-  const confirmStart = async () => {
+  const confirmStart = async (speakerSeparation: boolean) => {
     setStarting(true);
     setStartError(null);
     try {
       await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system }));
-      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language, title: title.trim() || undefined }));
+      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language, title: title.trim() || undefined,
+        ...(speakerSeparation ? { speaker_separation: true } : {}) }));
       setConsentOpen(false);
       setTitle("");
     } catch (e) {
@@ -251,6 +252,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
           language,
           sttProvider: readiness?.stt_provider ?? "the speech provider",
           notesProvider: readiness?.notes_provider ?? null,
+          speakerOffered: settings?.speaker_separation === true,
         }}
       />
     </div>

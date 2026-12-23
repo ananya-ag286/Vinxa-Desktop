@@ -178,6 +178,54 @@ export interface Readiness {
   notice_version: string;
   replay_mode: boolean;
   issues: { code: string; message: string }[];
+  speaker_separation?: SpeakerInfo;
+}
+
+/** Experimental speaker identification (Phase 1.2): the feature-specific notice the user accepts per recording. */
+export const SPEAKER_NOTICE_VERSION = "1";
+
+export type SpeakerModelState = "not_installed" | "downloading" | "verifying" | "ready" | "error";
+export interface SpeakerModelStatus {
+  state: SpeakerModelState;
+  installed: boolean;
+  downloaded_bytes: number;
+  size_bytes: number;
+  error: string | null;
+  name: string;
+  source_url: string;
+  licence: string;
+  licence_url: string;
+  attribution: string;
+  sha256: string;
+  runs_locally: boolean;
+  in_use: boolean;
+}
+/** Availability of the optional component, the model and the saved preference. Never contains voice data. */
+export interface SpeakerInfo {
+  experimental: boolean;
+  supported: boolean;
+  dependency_installed: boolean;
+  model: SpeakerModelStatus | null;
+  available: boolean;
+  unavailable_code: string | null;
+  unavailable_reason: string | null;
+  enabled: boolean;
+}
+export interface SessionSpeaker {
+  speaker_key: string;
+  label: string;
+  display_name: string | null;
+  name_confirmed: boolean;
+  color_index: number | null;
+  first_ms: number;
+  segment_count: number;
+  speech_ms: number;
+  editable: boolean;
+}
+export interface SpeakerList {
+  items: SessionSpeaker[];
+  undo: { available: boolean; summary: string | null };
+  summary?: string | null;
 }
 
 export interface Settings {
@@ -186,7 +234,8 @@ export interface Settings {
   language: Language;
   language_manual?: boolean;
   default_mode: Mode;
-  speaker_separation?: boolean; // read-only for the renderer until the consent UI (Step C) exists
+  /** Experimental speaker identification preference. Saving it is not consent: each recording asks again. */
+  speaker_separation?: boolean;
 }
 
 export interface SessionListItem {
@@ -242,6 +291,8 @@ export interface StartRequest {
   system_device_id: string;
   language: Language;
   title?: string;
+  /** The user ticked the extra speaker-identification consent for this recording. */
+  speaker_separation?: boolean;
 }
 
 // Result envelope for every IPC call. The renderer never sees raw exceptions.
@@ -300,6 +351,18 @@ export interface VinxaBridge {
   getCachedDevices(): Promise<IpcResult<CachedDevices>>;
   /** Collapse the caption window to its title bar (minimize) or expand it again. */
   setOverlayCollapsed(collapsed: boolean): Promise<IpcResult<null>>;
+  /** Make the consent popup taller when it also offers speaker identification (so it never scrolls). */
+  setConsentTall(tall: boolean): Promise<IpcResult<null>>;
+  getSpeakerInfo(): Promise<IpcResult<SpeakerInfo>>;
+  /** Download the speaker model. `expectedBytes` must equal the size the user was shown and confirmed. */
+  downloadSpeakerModel(expectedBytes: number): Promise<IpcResult<SpeakerInfo>>;
+  cancelSpeakerModelDownload(): Promise<IpcResult<SpeakerInfo>>;
+  removeSpeakerModel(): Promise<IpcResult<SpeakerInfo>>;
+  listSessionSpeakers(id: string): Promise<IpcResult<SpeakerList>>;
+  renameSpeaker(id: string, key: string, name: string | null): Promise<IpcResult<SpeakerList>>;
+  mergeSpeakers(id: string, source: string, target: string): Promise<IpcResult<SpeakerList>>;
+  reassignSegment(id: string, segmentId: string, speakerKey: string): Promise<IpcResult<SpeakerList>>;
+  undoSpeakerEdit(id: string): Promise<IpcResult<SpeakerList>>;
   onPush(listener: (msg: MainPush) => void): () => void;
 }
 
@@ -334,6 +397,16 @@ export const IPC = {
   consentPainted: "vinxa:consent-painted",
   getCachedDevices: "vinxa:get-cached-devices",
   setOverlayCollapsed: "vinxa:set-overlay-collapsed",
+  setConsentTall: "vinxa:set-consent-tall",
+  getSpeakerInfo: "vinxa:get-speaker-info",
+  downloadSpeakerModel: "vinxa:download-speaker-model",
+  cancelSpeakerModelDownload: "vinxa:cancel-speaker-model",
+  removeSpeakerModel: "vinxa:remove-speaker-model",
+  listSessionSpeakers: "vinxa:list-session-speakers",
+  renameSpeaker: "vinxa:rename-speaker",
+  mergeSpeakers: "vinxa:merge-speakers",
+  reassignSegment: "vinxa:reassign-segment",
+  undoSpeakerEdit: "vinxa:undo-speaker-edit",
   resetOverlayPosition: "vinxa:reset-overlay-position",
   openDataFolder: "vinxa:open-data-folder",
   push: "vinxa:push",

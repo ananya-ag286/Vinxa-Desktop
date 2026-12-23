@@ -47,3 +47,20 @@ describe("ConsentDialog", () => {
     expect(screen.getByRole("checkbox")).not.toBeChecked();
   });
 });
+
+describe("ConsentDialog speaker option", () => {
+  it("is hidden unless offered, and confirm reports whether it was ticked", async () => {
+    const onConfirm = vi.fn();
+    const { rerender } = render(<ConsentDialog open details={details} busy={false} error={null} onCancel={() => undefined} onConfirm={onConfirm} />);
+    expect(screen.queryByTestId("speaker-consent")).toBeNull();
+    rerender(<ConsentDialog open details={{ ...details, speakerOffered: true }} busy={false} error={null} onCancel={() => undefined} onConfirm={onConfirm} />);
+    const spk = screen.getByRole("checkbox", { name: /tell remote speakers apart/i });
+    expect(spk).not.toBeChecked();
+    await userEvent.click(screen.getByRole("checkbox", { name: /I have told everyone/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    expect(onConfirm).toHaveBeenLastCalledWith(false);
+    await userEvent.click(spk);
+    await userEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    expect(onConfirm).toHaveBeenLastCalledWith(true);
+  });
+});

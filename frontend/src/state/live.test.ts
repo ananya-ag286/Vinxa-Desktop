@@ -68,3 +68,36 @@ describe("live reducer", () => {
     expect(list[0]!.id).toBe("id50");
   });
 });
+
+describe("speaker label events", () => {
+  const withLine = () => liveReducer(recording, { type: "event", event: ev("transcript.final", { segment: seg("a", 500, "system") }) });
+  it("updates a caption's label in place without adding a line or reordering", () => {
+    let s = liveReducer(withLine(), { type: "event", event: ev("transcript.final", { segment: seg("b", 3000, "system") }, 2) });
+    s = liveReducer(s, { type: "event", event: ev("segment.speaker_updated",
+      { segment_id: "a", speaker_key: "remote-1", speaker: "Remote 1", speaker_change: true }, 3) });
+    expect(s.finals.map((f) => f.id)).toEqual(["a", "b"]);
+    expect(s.finals[0]).toMatchObject({ speaker: "Remote 1", speaker_key: "remote-1", speaker_change: true });
+    expect(s.finals[1]!.speaker).toBe("Remote");
+    // repeating the same update is idempotent
+    const again = liveReducer(s, { type: "event", event: ev("segment.speaker_updated",
+      { segment_id: "a", speaker_key: "remote-1", speaker: "Remote 1", speaker_change: true }, 4) });
+    expect(again.finals).toHaveLength(2);
+  });
+  it("renders Unknown Speaker labels and ignores updates for other sessions or missing lines", () => {
+    let s = liveReducer(withLine(), { type: "event", event: ev("segment.speaker_updated",
+      { segment_id: "a", speaker_key: "unknown", speaker: "Unknown Speaker", speaker_change: false }, 2) });
+    expect(s.finals[0]).toMatchObject({ speaker: "Unknown Speaker", speaker_key: "unknown" });
+    s = liveReducer(s, { type: "event", event: ev("segment.speaker_updated", { segment_id: "a", speaker_key: "remote-2", speaker: "Remote 2" }, 3, "other") });
+    s = liveReducer(s, { type: "event", event: ev("segment.speaker_updated", { segment_id: "zzz", speaker_key: "remote-2", speaker: "Remote 2" }, 4) });
+    expect(s.finals).toHaveLength(1);
+    expect(s.finals[0]!.speaker).toBe("Unknown Speaker");
+  });
+  it("keeps the fallback notice for its session, even when it arrives before the state event", () => {
+    let s = liveReducer(initialLive, { type: "event", event: ev("speakers.status", { state: "unavailable", message: "The model is missing." }) });
+    expect(s.speakerNotice).toEqual({ sessionId: "s1", message: "The model is missing." });
+    s = liveReducer(s, { type: "event", event: ev("recording.state", { state: "recording", capture_active: true, elapsed_ms: 0, active_duration_ms: 0, active_session: session }, 2) });
+    expect(s.speakerNotice?.sessionId).toBe("s1");
+    s = liveReducer(s, { type: "event", event: ev("recording.state", { state: "starting", capture_active: false, elapsed_ms: 0, active_duration_ms: 0, active_session: { ...session, id: "s2" } }, 3) });
+    expect(s.speakerNotice).toBeNull();
+  });
+});

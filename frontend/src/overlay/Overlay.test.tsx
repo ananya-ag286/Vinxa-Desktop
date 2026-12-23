@@ -54,3 +54,59 @@ describe("caption overlay", () => {
     expect(hideCaptions).toHaveBeenCalled();
   });
 });
+
+describe("caption overlay speaker labels", () => {
+  const labelled = (id: string, key: string, speaker: string, start: number, change = false): MainPush => ({
+    kind: "event",
+    event: { v: 1, backend_instance_id: "b1", seq: start, type: "transcript.final", session_id: "s1", at: "",
+      payload: { segment: { id, session_id: "s1", source: "system", speaker, speaker_key: key, speaker_change: change, stream_epoch: 1,
+        start_ms: start, end_ms: start + 900, text: `text ${id}`, confidence: null, language_detected: null } } },
+  });
+  const update = (id: string, key: string, speaker: string, seq: number, change = false): MainPush => ({
+    kind: "event",
+    event: { v: 1, backend_instance_id: "b1", seq, type: "segment.speaker_updated", session_id: "s1", at: "",
+      payload: { segment_id: id, speaker_key: key, speaker, speaker_change: change } },
+  });
+
+  it("shows numbered remote speakers in distinct colours, Unknown Speaker, and the change indicator", async () => {
+    render(<LiveProvider><Overlay /></LiveProvider>);
+    await screen.findByText("Recording");
+    act(() => {
+      push(labelled("a", "remote-1", "Remote 1", 1000));
+      push(labelled("b", "remote-2", "Remote 2", 3000, true));
+      push(labelled("c", "unknown", "Unknown Speaker", 5000));
+    });
+    const one = screen.getByText("Remote 1");
+    const two = screen.getByText("Remote 2");
+    expect(one.style.color).not.toBe("");
+    expect(one.style.color).not.toBe(two.style.color);
+    expect(screen.getByText("Unknown Speaker")).toHaveClass("italic");
+    expect(screen.getAllByText(/Possible speaker change/)).toHaveLength(1); // only line b
+  });
+
+  it("applies a late label to the same caption without duplicating it", async () => {
+    render(<LiveProvider><Overlay /></LiveProvider>);
+    await screen.findByText("Recording");
+    act(() => push(labelled("a", "pending", "Remote", 1000)));
+    expect(screen.getByText("Remote")).toBeInTheDocument();
+    act(() => {
+      push(update("a", "remote-1", "Remote 1", 2));
+      push(update("a", "remote-1", "Remote 1", 3));
+    });
+    expect(screen.getAllByText("text a")).toHaveLength(1);
+    expect(screen.getByText("Remote 1")).toBeInTheDocument();
+    expect(screen.queryByText("Remote")).toBeNull();
+  });
+
+  it("falls back to plain Remote and says so when speaker identification fails", async () => {
+    render(<LiveProvider><Overlay /></LiveProvider>);
+    await screen.findByText("Recording");
+    act(() => {
+      push({ kind: "event", event: { v: 1, backend_instance_id: "b1", seq: 1, type: "speakers.status", session_id: "s1", at: "",
+        payload: { state: "unavailable", message: "The model could not be loaded." } } });
+      push(labelled("a", "remote", "Remote", 1000));
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/Speaker names are unavailable/);
+    expect(screen.getByText("Remote")).toBeInTheDocument();
+  });
+});

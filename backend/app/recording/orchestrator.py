@@ -30,6 +30,9 @@ from ..transcription.base import SttFailure, SttProvider, SttResult, SttStream
 log = logging.getLogger("vinxa.recording")
 
 NOTICE_VERSION = "1"
+# Feature-specific notice for experimental speaker identification (separate from recording consent). Bump it
+# whenever the wording the user sees in the consent popup/dialog changes materially.
+SPEAKER_NOTICE_VERSION = "1"
 CONSENT_TTL_S = 120
 FINISH_TIMEOUT_S = 6.0
 LEVEL_INTERVAL_S = 0.15
@@ -56,6 +59,8 @@ class ConsentReceipt:
     notice_version: str
     accepted_at: str
     expires: float
+    speaker_separation: bool = False   # this receipt also carries the user's speaker-identification consent
+    speaker_notice_version: str | None = None
 
 
 @dataclass
@@ -166,16 +171,36 @@ class Orchestrator:
         raise ApiError(503, "DEVICE_UNAVAILABLE", f"The selected {kind} is not available. Refresh devices.", True)
 
     # ------------------------------------------------------------------ consent
+    def speakers_in_use(self) -> bool:
+        """True while a recording is using the speaker model (it must not be removed then)."""
+        return self.active is not None and self.active.speakers is not None
+
+    def _require_speakers_ready(self) -> None:
+        svc = self.speakers
+        problem = (("SPEAKERS_UNAVAILABLE", "Speaker identification is not available in this version.") if svc is None
+                   else svc.unavailable())
+        if problem is None and not self.repo.get_settings().get("speaker_separation"):
+            problem = ("SPEAKERS_DISABLED", "Turn on Experimental speaker identification in Settings first.")
+        if problem is not None:
+            raise ApiError(409, problem[0], problem[1])
+
     def create_consent(self, req: ConsentRequest) -> ConsentReceipt:
         if req.notice_version != NOTICE_VERSION:
             raise ApiError(409, "CONSENT_OUTDATED", "The consent notice changed. Review it again.")
         if req.mode != "online":
             raise ApiError(409, "MODE_UNAVAILABLE", "Offline mode is not available yet.")
+        if req.speaker_separation:
+            # Feature-specific consent: needs the notice the user actually saw, the saved opt-in and a usable model.
+            if req.speaker_notice_version != SPEAKER_NOTICE_VERSION:
+                raise ApiError(409, "CONSENT_OUTDATED", "The speaker identification notice changed. Review it again.")
+            self._require_speakers_ready()
         now = time.monotonic()
         self._receipts = {k: r for k, r in self._receipts.items() if r.expires > now}
         receipt = ConsentReceipt(id=str(uuid.uuid4()), mode=req.mode, mic_device_id=req.mic_device_id,
                                  system_device_id=req.system_device_id, notice_version=req.notice_version,
-                                 accepted_at=utc_now(), expires=now + CONSENT_TTL_S)
+                                 accepted_at=utc_now(), expires=now + CONSENT_TTL_S,
+                                 speaker_separation=req.speaker_separation,
+                                 speaker_notice_version=SPEAKER_NOTICE_VERSION if req.speaker_separation else None)
         self._receipts[receipt.id] = receipt
         return receipt
 
@@ -211,12 +236,14 @@ class Orchestrator:
             mic_name = self._device_name("mic", req.mic_device_id, scan)
             system_name = self._device_name("system", req.system_device_id, scan)
             title = (req.title or "").strip() or f"Meeting {datetime.now().strftime('%d %b %Y, %H:%M')}"
-            separation, speakers_error = await self._separation_wanted()
+            separation, speakers_error = await self._separation_wanted(receipt)
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
                 consent_at=receipt.accepted_at, mic_device_id=req.mic_device_id, mic_name=mic_name,
                 system_device_id=req.system_device_id, system_name=system_name, stt_provider=self.stt.name,
-                notes_provider=self.notes_provider_name, speaker_separation=separation)
+                notes_provider=self.notes_provider_name, speaker_separation=separation,
+                speaker_consent_version=receipt.speaker_notice_version if separation else None,
+                speaker_consent_at=receipt.accepted_at if separation else None)
             self._loop = asyncio.get_running_loop()
             self.active = ActiveSession(id=session_id, mic_device_id=req.mic_device_id,
                                         system_device_id=req.system_device_id, mic_name=mic_name,
@@ -570,11 +597,17 @@ class Orchestrator:
         return handler
 
     # ------------------------------------------------------------------ experimental speaker separation
-    async def _separation_wanted(self) -> tuple[bool, str | None]:
-        """True when the developer flag and the stored opt-in are on and the engine loads. Never raises."""
+    async def _separation_wanted(self, receipt: ConsentReceipt) -> tuple[bool, str | None]:
+        """True only when this session's consent receipt carries the speaker consent, the saved opt-in is still
+        on, the feature is available and the engine loads. The saved preference alone never activates anything.
+        Never raises: any problem means an ordinary You/Remote session."""
         svc = self.speakers
-        if svc is None or not svc.experimental or not self.repo.get_settings().get("speaker_separation"):
+        if svc is None or not receipt.speaker_separation:
             return False, None
+        problem = svc.unavailable() or (None if self.repo.get_settings().get("speaker_separation") else
+                                       ("SPEAKERS_DISABLED", "Speaker identification was turned off."))
+        if problem is not None:
+            return False, f"{problem[1]} Recording continues with You and Remote labels."
         try:
             await asyncio.to_thread(svc.engine)  # first call verifies and loads the model (off the loop)
             return True, None

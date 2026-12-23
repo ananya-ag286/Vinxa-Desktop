@@ -33,11 +33,38 @@ export function language(v: unknown): Language {
   return v as Language;
 }
 
+const SPEAKER_KEY_RE = /^(remote-\d{1,3}|unknown|new)$/;
+/** A numbered remote speaker; `unknown` and `new` only where the caller allows them (phrase reassignment). */
+export function speakerKey(v: unknown, allow: { unknown?: boolean; fresh?: boolean } = {}): string {
+  if (typeof v !== "string" || !SPEAKER_KEY_RE.test(v) || (v === "unknown" && !allow.unknown) || (v === "new" && !allow.fresh)) {
+    throw new InvalidInput("Invalid speaker.");
+  }
+  return v;
+}
+export function segmentId(v: unknown): string {
+  if (typeof v !== "string" || !ID_RE.test(v)) throw new InvalidInput("Invalid line.");
+  return v;
+}
+/** A speaker name typed by the user: plain text, whitespace collapsed, at most 60 characters; empty clears it. */
+export function speakerName(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "string") throw new InvalidInput("Invalid name.");
+  const s = v.replace(/\s+/g, " ").trim();
+  if (s.length > 60) throw new InvalidInput("Names can have at most 60 characters.");
+  return s || null;
+}
+export function modelBytes(v: unknown): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v <= 0 || v > 10_000_000_000) throw new InvalidInput("Invalid size.");
+  return v;
+}
 export function startRequest(v: unknown): StartRequest {
   if (!v || typeof v !== "object") throw new InvalidInput("Invalid request.");
   const o = v as Record<string, unknown>;
   const title = o.title === undefined || o.title === "" ? undefined : text(o.title, 120);
-  return { mic_device_id: deviceId(o.mic_device_id), system_device_id: deviceId(o.system_device_id), language: language(o.language), title };
+  return {
+    mic_device_id: deviceId(o.mic_device_id), system_device_id: deviceId(o.system_device_id), language: language(o.language), title,
+    speaker_separation: o.speaker_separation === true,
+  };
 }
 
 export function restartAudio(v: unknown): RestartAudioRequest {
@@ -61,6 +88,7 @@ export function settingsPatch(v: unknown): Partial<Settings> {
     if (key === "mic_device_id" || key === "system_device_id") out[key] = deviceId(o[key]);
     else if (key === "language") out.language = language(o[key]);
     else if (key === "language_manual") out.language_manual = o[key] === true;
+    else if (key === "speaker_separation") out.speaker_separation = o[key] === true; // availability is validated by the backend
     else throw new InvalidInput("Unknown setting.");
   }
   return out;

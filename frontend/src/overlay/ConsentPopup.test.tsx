@@ -27,6 +27,7 @@ beforeEach(() => {
     closeConsent: vi.fn(() => ok(null)),
     minimizeConsent: vi.fn(() => ok(null)),
     consentPainted: vi.fn(() => ok(null)),
+    setConsentTall: vi.fn(() => ok(null)),
     onPush: vi.fn((fn: (m: MainPush) => void) => { push = fn; return () => undefined; }),
   };
   window.vinxa = b as unknown as VinxaBridge;
@@ -85,5 +86,66 @@ describe("standalone consent popup", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start recording" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("not available");
     expect(b.closeConsent).not.toHaveBeenCalled();
+  });
+});
+
+describe("speaker identification consent in the popup", () => {
+  const speakerBox = () => screen.getByRole("checkbox", { name: /tell remote speakers apart/i }) as HTMLInputElement;
+  const recordBox = () => screen.getByRole("checkbox", { name: /Everyone in this conversation/ }) as HTMLInputElement;
+  const withSpeakers = (on: boolean) => {
+    b.getSettings = vi.fn(() => ok({ mic_device_id: "mic:Headset", system_device_id: "system:Speakers", language: "auto", default_mode: "online", speaker_separation: on }));
+  };
+  it("is not offered when the setting is off, and the window stays compact", async () => {
+    render(<ConsentPopup />);
+    await screen.findByText("Headset");
+    expect(screen.queryByTestId("speaker-consent")).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    await waitFor(() => expect(b.setConsentTall).toHaveBeenLastCalledWith(false));
+  });
+
+  it("explains the feature, starts unticked, grows the window, and sends no speaker consent when left unticked", async () => {
+    withSpeakers(true);
+    render(<ConsentPopup />);
+    await screen.findByTestId("speaker-consent");
+    await waitFor(() => expect(b.setConsentTall).toHaveBeenLastCalledWith(true));
+    const box = screen.getByTestId("speaker-consent");
+    expect(box).toHaveTextContent(/temporarily on this PC/);
+    expect(box).toHaveTextContent(/never saved/);
+    expect(box).toHaveTextContent(/other meetings/);
+    expect(box).toHaveTextContent(/online speech service/);
+    expect(box).toHaveTextContent(/experimental/i);
+    expect(box).toHaveTextContent(/inaccurate/);
+    expect(box).toHaveTextContent(/Participants must be told/);
+    expect(speakerBox().checked).toBe(false);
+    await userEvent.click(recordBox());
+    await userEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    await waitFor(() => expect(b.confirmConsentAndStart).toHaveBeenCalled());
+    expect(b.confirmConsentAndStart).toHaveBeenCalledWith({ mic_device_id: "mic:Headset", system_device_id: "system:Speakers", language: "auto" });
+  });
+
+  it("sends the extra consent only when ticked, and forgets it on every open", async () => {
+    withSpeakers(true);
+    render(<ConsentPopup />);
+    await screen.findByTestId("speaker-consent");
+    await userEvent.click(speakerBox());
+    expect(speakerBox().checked).toBe(true);
+    act(() => push({ kind: "consent-open", openId: 2 }));
+    await waitFor(() => expect(speakerBox().checked).toBe(false));
+    await userEvent.click(recordBox());
+    await userEvent.click(speakerBox());
+    await userEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    await waitFor(() => expect(b.confirmConsentAndStart).toHaveBeenCalled());
+    expect(b.confirmConsentAndStart).toHaveBeenCalledWith(expect.objectContaining({ speaker_separation: true }));
+  });
+
+  it("cancel never starts anything, and ticking only the speaker box does not enable Start", async () => {
+    withSpeakers(true);
+    render(<ConsentPopup />);
+    await screen.findByTestId("speaker-consent");
+    await userEvent.click(speakerBox());
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeDisabled();
+    await userEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]!);
+    expect(b.closeConsent).toHaveBeenCalled();
+    expect(b.confirmConsentAndStart).not.toHaveBeenCalled();
   });
 });

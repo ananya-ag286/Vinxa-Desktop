@@ -2,6 +2,7 @@ import { ChevronDown, Minus, Mic, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type Readiness, type Settings } from "../../../electron/shared/contract";
 import { DevicePicker } from "../components/DevicePicker";
+import { SpeakerConsentOption } from "../components/SpeakerConsentOption";
 import { Banner, Button, IconButton } from "../components/ui";
 import { bridge, call, errorMessage, getBridge } from "../lib/bridge";
 import { pickDevice, useDevices } from "../state/useDevices";
@@ -21,6 +22,7 @@ export function ConsentPopup() {
   const [mic, setMic] = useState("");
   const [system, setSystem] = useState("");
   const [agreed, setAgreed] = useState(false);
+  const [speakerAgreed, setSpeakerAgreed] = useState(false);
   const [editDevices, setEditDevices] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,6 +41,7 @@ export function ConsentPopup() {
     return b.onPush((msg) => {
       if (msg.kind !== "consent-open") return;
       setAgreed(false);
+      setSpeakerAgreed(false); // the extra consent is never remembered either
       setBusy(false);
       setError(null);
       setEditDevices(false);
@@ -61,6 +64,12 @@ export function ConsentPopup() {
     setSystem((s) => pickDevice(devices.list!.devices, "system", s, settings.system_device_id));
   }, [devices.list, settings]);
 
+  // The experimental option is offered only when it is enabled in Settings (and therefore installed).
+  const speakerOffered = settings?.speaker_separation === true;
+  useEffect(() => {
+    void getBridge()?.setConsentTall(speakerOffered);
+  }, [speakerOffered]);
+
   const cancel = useCallback(() => void call(bridge().closeConsent()), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -82,7 +91,8 @@ export function ConsentPopup() {
     setError(null);
     try {
       await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system }));
-      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language }));
+      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language,
+        ...(speakerOffered && speakerAgreed ? { speaker_separation: true } : {}) }));
       await call(bridge().closeConsent());
     } catch (e) {
       setError(errorMessage(e));
@@ -128,6 +138,7 @@ export function ConsentPopup() {
           <li>Live audio goes to <strong className="font-semibold text-ink">{readiness?.stt_provider ?? "the speech service"}</strong> ({LANGUAGE_LABELS[language]}); after you stop, transcript text goes to {readiness?.notes_provider ? <strong className="font-semibold text-ink">{readiness.notes_provider}</strong> : "no one (notes off)"} for notes.</li>
           <li>Saved on this PC. Providers may keep data under their own policies.</li>
         </ul>
+        {speakerOffered && <SpeakerConsentOption compact checked={speakerAgreed} onChange={setSpeakerAgreed} />}
         {blocking.map((i) => <Banner key={i.code} tone="error" title={i.message} />)}
         {error && <p role="alert" className="font-medium text-rec">{error}</p>}
       </div>

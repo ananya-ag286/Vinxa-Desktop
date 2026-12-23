@@ -1,6 +1,7 @@
 import { Mic, Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language } from "../../../electron/shared/contract";
+import { SpeakerConsentOption } from "./SpeakerConsentOption";
 import { Button, Dialog } from "./ui";
 
 export interface ConsentDetails {
@@ -9,16 +10,20 @@ export interface ConsentDetails {
   language: Language;
   sttProvider: string;
   notesProvider: string | null;
+  /** The experimental speaker option is enabled in Settings and may be offered. */
+  speakerOffered?: boolean;
 }
 
 /** Recording consent. Cancel has initial focus; Start stays disabled until the checkbox is ticked. */
 export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm }: {
-  open: boolean; details: ConsentDetails; busy: boolean; error: string | null; onCancel: () => void; onConfirm: () => void;
+  open: boolean; details: ConsentDetails; busy: boolean; error: string | null; onCancel: () => void; onConfirm: (speakerSeparation: boolean) => void;
 }) {
   const [agreed, setAgreed] = useState(false);
+  const [speakerAgreed, setSpeakerAgreed] = useState(false);
   useEffect(() => {
-    if (open) setAgreed(false); // fresh confirmation every time; never remembered
+    if (open) { setAgreed(false); setSpeakerAgreed(false); } // fresh confirmation every time; never remembered
   }, [open]);
+  const offered = details.speakerOffered === true;
 
   return (
     <Dialog
@@ -30,7 +35,7 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
       footer={
         <>
           <Button onClick={onCancel} disabled={busy} data-autofocus>Cancel</Button>
-          <Button variant="record" onClick={onConfirm} disabled={!agreed} busy={busy}>Start recording</Button>
+          <Button variant="record" onClick={() => onConfirm(offered && speakerAgreed)} disabled={!agreed} busy={busy}>Start recording</Button>
         </>
       }
     >
@@ -57,6 +62,7 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
           )}
           <li>Sessions are saved on this PC. Providers may keep data under their own policies.</li>
         </ul>
+        {offered && <SpeakerConsentOption checked={speakerAgreed} onChange={setSpeakerAgreed} />}
         <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line bg-canvas px-3 py-2.5">
           <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[var(--color-accent)]" checked={agreed}
             onChange={(e) => setAgreed(e.target.checked)} />

@@ -2,10 +2,12 @@ import { ArrowLeft, Check, CheckSquare, Download, FileText, Lightbulb, ListCheck
 import { useCallback, useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type Notes, type Segment, type Session } from "../../../electron/shared/contract";
 import { NotesStatusBadge, SessionStatusBadge } from "../components/status";
+import { SpeakersPanel } from "../components/SpeakersPanel";
 import { TranscriptLine } from "../components/Transcript";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, IconButton, SectionTitle, Spinner, TextInput } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { dateTime, duration } from "../lib/format";
+import { hasSpeakerData } from "../lib/speakers";
 import { useLive } from "../state/LiveProvider";
 
 export function SessionPage({ id, back }: { id: string; back: () => void }) {
@@ -19,6 +21,7 @@ export function SessionPage({ id, back }: { id: string; back: () => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [highlight, setHighlight] = useState<string | null>(null);
+  const [reassign, setReassign] = useState<Segment | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -110,6 +113,9 @@ export function SessionPage({ id, back }: { id: string; back: () => void }) {
 
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] gap-5">
         <div className="space-y-5">
+          {hasSpeakerData(segments) && (
+            <SpeakersPanel sessionId={id} onChanged={() => void load()} reassign={reassign} onCloseReassign={() => setReassign(null)} />
+          )}
           <NotesPanel session={session} notes={notes} jumpTo={jumpTo} busy={busy === "retry"}
             retry={() => act("retry", async () => { await call(bridge().retryNotes(id)); await load(); })} />
         </div>
@@ -121,7 +127,8 @@ export function SessionPage({ id, back }: { id: string; back: () => void }) {
           <div className="selectable flex-1 space-y-3 overflow-y-auto px-5 py-4">
             {segments.length === 0 ? (
               <EmptyState icon={<FileText size={18} />} title="No speech was transcribed">Nothing was said while this session was recording.</EmptyState>
-            ) : segments.map((s) => <TranscriptLine key={s.id} segment={s} highlighted={highlight === s.id} />)}
+            ) : segments.map((s) => <TranscriptLine key={s.id} segment={s} highlighted={highlight === s.id}
+              onChangeSpeaker={session.status === "recording" || session.status === "paused" ? undefined : setReassign} />)}
           </div>
         </Card>
       </div>

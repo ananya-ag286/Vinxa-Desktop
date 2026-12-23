@@ -107,6 +107,7 @@ export function resetOverlay(win: BrowserWindow | null, prefs: Prefs) {
   if (win && !win.isDestroyed()) win.setBounds(defaultOverlayBounds());
 }
 
+export const CONSENT_TALL_HEIGHT = 480; // when the popup also offers speaker identification
 export const CONSENT_SIZE = { width: 420, height: 352 }; // fits the default content at 100–150% scaling; body scrolls only when "Change" expands
 
 /**
@@ -136,10 +137,10 @@ export function createConsentWindow(ctx: WindowContext): BrowserWindow {
 }
 
 /** Center on the display under the cursor, fitted to that display's work area (DPI-independent DIPs). */
-export function placeConsentWindow(win: BrowserWindow) {
+export function placeConsentWindow(win: BrowserWindow, tall = false) {
   const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const width = Math.min(CONSENT_SIZE.width, area.width - 16);
-  const height = Math.min(CONSENT_SIZE.height, area.height - 16);
+  const height = Math.min(tall ? CONSENT_TALL_HEIGHT : CONSENT_SIZE.height, area.height - 16);
   win.setBounds({ x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height });
 }
 

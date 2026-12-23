@@ -36,7 +36,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Privacy and data han
 
 - Captions appear when each phrase ends, not word by word (measured: about 1 s after the phrase ends). A "speaking…" cue shows while a phrase is in progress.
 - Auto-detect and Hinglish use code-mixed output: Hindi in Devanagari, English words in Latin script.
-- No live speaker diarization: several remote participants all appear as **Remote**.
+- Gnani gives no speaker diarization: by default all remote participants appear as **Remote**. An optional, **experimental** on-device speaker separation (below) can label them Remote 1, Remote 2 and so on.
 - Timestamps are per phrase and approximate (no word-level timestamps).
 - Gnani limits each stream to 15 minutes; Vinxa opens a fresh stream automatically before the limit.
 
@@ -93,6 +93,15 @@ Do not start the Python backend separately; Electron launches it with a private 
 
 Settings and the Record screen show which shortcut Windows actually granted.
 
+### Experimental: tell remote speakers apart (optional)
+
+Off by default and experimental: in our tests it labelled about 88% of speech correctly on clean English, 81% on mixed English and Hindi, 77% on Hindi and 65% with noise, and 65-71% on real meetings. It can mix up voices; unsure phrases show as **Unknown Speaker**. Labels are Remote 1, Remote 2 and so on, never real identities.
+
+1. Install the optional component once: `cd backend` then `.venv\Scripts\python.exe -m pip install -r requirements-speakers.txt`. Without it everything else works as usual.
+2. In **Settings > Experimental speaker identification**, choose **Download** and confirm. The voice model is 28.3 MB (Apache-2.0, 3D-Speaker CAM++ by Alibaba, ONNX by sherpa-onnx), runs on your PC and uses no API credits. You can cancel, retry or remove it. It is checked against a fixed SHA-256 before use.
+3. Switch on **Offer speaker identification when I start a recording**. Saving this is not consent.
+4. When you start a recording, the consent window shows an extra, unticked box. Tick it to use the feature for that recording only. Voice characteristics are analysed temporarily on your PC, kept only for that recording, never saved and never used to recognise anyone in other meetings. Transcription still uses the online speech service. Tell the participants.
+5. After the meeting, open the session: the **Speakers** panel lets you rename, merge and undo, and clicking a speaker name in the transcript moves that line to someone else. Names show in the transcript, search and Markdown export.
 ## Configuration
 
 Keys are read only by the local Python backend from `.env` in the repository root. `.env` is gitignored; never commit it.
@@ -126,6 +135,8 @@ cd backend; $env:VINXA_LIVE_TESTS = "1"; $env:PYTHONIOENCODING = "utf-8"; .venv\
 cd backend; $env:VINXA_HARDWARE_TESTS = "1"; .venv\Scripts\python.exe -m pytest -m hardware -s
 
 # Full desktop app, real Gnani, audio replayed from fixture files, screenshots in test-results\smoke
+# (Developer, no credits) speaker identification smoke with a mock speech provider; downloads the 28 MB model once:
+#   npm run smoke:speakers
 npm run smoke:live
 ```
 

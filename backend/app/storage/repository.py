@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..models import Notes, Segment, Session, SessionSpeaker
+from ..errors import ApiError
+from ..models import Notes, Segment, Session, SessionSpeaker, SpeakerSummary
 
 SNIPPET_START = "\u0002"
 SNIPPET_END = "\u0003"
@@ -96,6 +97,20 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (session_id, speaker_key)
     );
     """,
+    # v3 (Phase 1.2 Steps B/C): feature-specific consent metadata and an undo log for the user's speaker
+    # corrections. The log stores only speaker keys, label/name text and segment ids, never audio or voice data.
+    """
+    ALTER TABLE sessions ADD COLUMN speaker_consent_version TEXT;
+    ALTER TABLE sessions ADD COLUMN speaker_consent_at TEXT;
+    CREATE TABLE speaker_edits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        summary TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_speaker_edits_session ON speaker_edits(session_id, id);
+    """,
 ]
 
 
@@ -168,15 +183,17 @@ class Repository:
     # ---- sessions ----
     def create_session(self, *, title: str, mode: str, language: str, consent_version: str, consent_at: str,
                        mic_device_id: str, mic_name: str, system_device_id: str, system_name: str,
-                       stt_provider: str, notes_provider: str | None, speaker_separation: bool = False) -> str:
+                       stt_provider: str, notes_provider: str | None, speaker_separation: bool = False,
+                       speaker_consent_version: str | None = None, speaker_consent_at: str | None = None) -> str:
         session_id = str(uuid.uuid4())
         self._tx([(
             """INSERT INTO sessions (id, title, mode, language, created_at, status, notes_status,
                    consent_version, consent_at, mic_device_id, mic_name, system_device_id, system_name,
-                   stt_provider, notes_provider, speaker_separation)
-               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   stt_provider, notes_provider, speaker_separation, speaker_consent_version, speaker_consent_at)
+               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (session_id, title, mode, language, utc_now(), consent_version, consent_at, mic_device_id,
-             mic_name, system_device_id, system_name, stt_provider, notes_provider, int(speaker_separation)),
+             mic_name, system_device_id, system_name, stt_provider, notes_provider, int(speaker_separation),
+             speaker_consent_version, speaker_consent_at),
         )])
         return session_id
 
@@ -202,6 +219,7 @@ class Repository:
             partial_reason=row["partial_reason"], mic_name=row["mic_name"], system_name=row["system_name"],
             stt_provider=row["stt_provider"], notes_provider=row["notes_provider"],
             segment_count=row["segment_count"], speaker_separation=bool(row["speaker_separation"]),
+            speaker_consent_version=row["speaker_consent_version"],
         )
 
     _SESSION_SELECT = """SELECT s.*, (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count
@@ -322,6 +340,203 @@ class Repository:
                                       (session_id,)).fetchall()
         return {r["id"] for r in rows}
 
+    # ---- speaker management (Step C): rename / merge / reassign with a persistent undo log ----
+    EDIT_LOG_LIMIT = 50
+    _REMOTE_KEY = re.compile(r"^remote-(\d{1,3})$")
+    _RESERVED_NAMES = {"you", "unknown speaker", "unknown", "remote"}
+
+    @staticmethod
+    def _clean_name(name: str | None) -> str | None:
+        if name is None:
+            return None
+        cleaned = "".join(ch for ch in name if ch.isprintable())
+        cleaned = " ".join(cleaned.split())
+        if len(cleaned) > 60:
+            raise ApiError(422, "INVALID_REQUEST", "Speaker names can have at most 60 characters.")
+        return cleaned or None
+
+    def _require_remote_key(self, key: str) -> None:
+        if not self._REMOTE_KEY.match(key):
+            raise ApiError(409, "SPEAKER_NOT_EDITABLE", "This speaker cannot be changed. Use a numbered remote speaker.")
+
+    def _speaker_rows(self, session_id: str) -> list[sqlite3.Row]:
+        return self._conn.execute("SELECT * FROM session_speakers WHERE session_id = ? ORDER BY first_ms, speaker_key",
+                                  (session_id,)).fetchall()
+
+    def _snapshot(self, session_id: str, segment_ids: list[str]) -> dict:
+        """What undo needs: every speaker row and the changed segments' speaker fields (no audio, no voice data)."""
+        segs = []
+        for i in range(0, len(segment_ids), 400):
+            chunk = segment_ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                    f"""SELECT id, speaker_key, speaker, speaker_change, speaker_locked FROM segments
+                        WHERE session_id = ? AND id IN ({marks})""", (session_id, *chunk)):
+                segs.append({"id": r["id"], "speaker_key": r["speaker_key"], "speaker": r["speaker"],
+                             "speaker_change": r["speaker_change"], "speaker_locked": r["speaker_locked"]})
+        return {"speakers": [dict(r) for r in self._speaker_rows(session_id)], "segments": segs}
+
+    def _log_statements(self, session_id: str, summary: str, snapshot: dict) -> list[tuple[str, tuple[Any, ...]]]:
+        return [
+            ("INSERT INTO speaker_edits (session_id, summary, payload, created_at) VALUES (?, ?, ?, ?)",
+             (session_id, summary, json.dumps(snapshot, ensure_ascii=False), utc_now())),
+            ("""DELETE FROM speaker_edits WHERE session_id = ? AND id NOT IN
+                   (SELECT id FROM speaker_edits WHERE session_id = ? ORDER BY id DESC LIMIT ?)""",
+             (session_id, session_id, self.EDIT_LOG_LIMIT)),
+        ]
+
+    def speaker_summaries(self, session_id: str) -> list[SpeakerSummary]:
+        with self._lock:
+            rows = self._speaker_rows(session_id)
+            agg = {r["speaker_key"]: (r["c"], r["ms"]) for r in self._conn.execute(
+                """SELECT speaker_key, COUNT(*) AS c, COALESCE(SUM(end_ms - start_ms), 0) AS ms FROM segments
+                   WHERE session_id = ? AND source = 'system' AND speaker_key IS NOT NULL GROUP BY speaker_key""",
+                (session_id,))}
+        out = [SpeakerSummary(speaker_key=r["speaker_key"], label=r["label"], display_name=r["display_name"],
+                              name_confirmed=bool(r["name_confirmed"]), color_index=r["color_index"], first_ms=r["first_ms"],
+                              segment_count=agg.get(r["speaker_key"], (0, 0))[0], speech_ms=agg.get(r["speaker_key"], (0, 0))[1])
+               for r in rows]
+        known = {s.speaker_key for s in out}
+        for key, label in (("unknown", "Unknown Speaker"), ("remote", "Remote"), ("pending", "Remote")):
+            if key in agg and key not in known:
+                out.append(SpeakerSummary(speaker_key=key, label=label, segment_count=agg[key][0], speech_ms=agg[key][1],
+                                          editable=False))
+        return out
+
+    def last_speaker_edit(self, session_id: str) -> str | None:
+        with self._lock:
+            r = self._conn.execute("SELECT summary FROM speaker_edits WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                                   (session_id,)).fetchone()
+        return r["summary"] if r else None
+
+    def _segment_ids_for_keys(self, session_id: str, keys: list[str]) -> list[str]:
+        marks = ",".join("?" * len(keys))
+        return [r["id"] for r in self._conn.execute(
+            f"SELECT id FROM segments WHERE session_id = ? AND speaker_key IN ({marks})", (session_id, *keys))]
+
+    def rename_speaker(self, session_id: str, key: str, name: str | None) -> str:
+        """Set (or clear, with None/empty) the user's name for a remote speaker. Returns the edit summary."""
+        self._require_remote_key(key)
+        clean = self._clean_name(name)
+        with self._lock:
+            rows = {r["speaker_key"]: r for r in self._speaker_rows(session_id)}
+            row = rows.get(key)
+            if row is None:
+                raise ApiError(404, "SPEAKER_NOT_FOUND", "That speaker is not in this session.")
+            if clean:
+                taken = set(self._RESERVED_NAMES)
+                for k, r in rows.items():
+                    if k != key:
+                        taken.add(r["label"].casefold())
+                        if r["display_name"]:
+                            taken.add(r["display_name"].casefold())
+                if clean.casefold() in taken:
+                    raise ApiError(409, "SPEAKER_NAME_IN_USE", "Another speaker already has that name.")
+            seg_ids = self._segment_ids_for_keys(session_id, [key])
+            snap = self._snapshot(session_id, seg_ids)
+            shown = clean or row["label"]
+            summary = f"Renamed {row['display_name'] or row['label']} to {shown}" if clean else f"Removed the name of {row['display_name'] or row['label']}"
+            self._tx([
+                ("UPDATE session_speakers SET display_name = ?, name_confirmed = ? WHERE session_id = ? AND speaker_key = ?",
+                 (clean, int(clean is not None), session_id, key)),
+                ("UPDATE segments SET speaker = ? WHERE session_id = ? AND speaker_key = ?", (shown, session_id, key)),
+                *self._log_statements(session_id, summary, snap),
+            ])
+        return summary
+
+    def merge_speakers(self, session_id: str, source: str, target: str) -> str:
+        """Move every line of `source` to `target` and remove `source`. A name only the source had carries over."""
+        self._require_remote_key(source)
+        self._require_remote_key(target)
+        if source == target:
+            raise ApiError(422, "INVALID_REQUEST", "Choose two different speakers to merge.")
+        with self._lock:
+            rows = {r["speaker_key"]: r for r in self._speaker_rows(session_id)}
+            if source not in rows or target not in rows:
+                raise ApiError(404, "SPEAKER_NOT_FOUND", "That speaker is not in this session.")
+            src, tgt = rows[source], rows[target]
+            name = tgt["display_name"] if tgt["name_confirmed"] else (src["display_name"] if src["name_confirmed"] else None)
+            shown = name or tgt["label"]
+            snap = self._snapshot(session_id, self._segment_ids_for_keys(session_id, [source, target]))
+            summary = f"Merged {src['display_name'] or src['label']} into {tgt['display_name'] or tgt['label']}"
+            self._tx([
+                ("UPDATE segments SET speaker_key = ?, speaker = ?, speaker_locked = 1 WHERE session_id = ? AND speaker_key = ?",
+                 (target, shown, session_id, source)),
+                ("UPDATE segments SET speaker = ? WHERE session_id = ? AND speaker_key = ?", (shown, session_id, target)),
+                ("UPDATE session_speakers SET display_name = ?, name_confirmed = ? WHERE session_id = ? AND speaker_key = ?",
+                 (name, int(name is not None), session_id, target)),
+                ("DELETE FROM session_speakers WHERE session_id = ? AND speaker_key = ?", (session_id, source)),
+                *self._log_statements(session_id, summary, snap),
+            ])
+        return summary
+
+    def reassign_segment(self, session_id: str, segment_id: str, to_key: str) -> str:
+        """Give one remote phrase to an existing speaker, to Unknown Speaker or to a brand-new speaker.
+        The phrase becomes user-locked, so automatic labelling never changes it."""
+        if to_key not in ("unknown", "new"):
+            self._require_remote_key(to_key)
+        with self._lock:
+            seg = self._conn.execute("SELECT id, source, speaker_key, start_ms FROM segments WHERE session_id = ? AND id = ?",
+                                     (session_id, segment_id)).fetchone()
+            if seg is None:
+                raise ApiError(404, "SEGMENT_NOT_FOUND", "That line is not in this session.")
+            if seg["source"] != "system":
+                raise ApiError(409, "SPEAKER_NOT_EDITABLE", "Only remote lines can be assigned to a remote speaker.")
+            rows = {r["speaker_key"]: r for r in self._speaker_rows(session_id)}
+            statements: list[tuple[str, tuple[Any, ...]]] = []
+            if to_key == "unknown":
+                label = text = "Unknown Speaker"
+            elif to_key == "new":
+                used = [int(m.group(1)) for k in rows if (m := self._REMOTE_KEY.match(k))]
+                used += [int(m.group(1)) for (k,) in self._conn.execute(
+                    "SELECT DISTINCT speaker_key FROM segments WHERE session_id = ? AND speaker_key IS NOT NULL", (session_id,))
+                    if (m := self._REMOTE_KEY.match(k))]
+                n = max(used, default=0) + 1
+                to_key, label = f"remote-{n}", f"Remote {n}"
+                text = label
+                statements.append(("""INSERT INTO session_speakers (session_id, speaker_key, label, color_index, first_ms)
+                                      VALUES (?, ?, ?, ?, ?)""", (session_id, to_key, label, len(rows), seg["start_ms"])))
+            else:
+                if to_key not in rows:
+                    raise ApiError(404, "SPEAKER_NOT_FOUND", "That speaker is not in this session.")
+                label = rows[to_key]["label"]
+                text = rows[to_key]["display_name"] if rows[to_key]["name_confirmed"] and rows[to_key]["display_name"] else label
+            snap = self._snapshot(session_id, [segment_id])
+            old = seg["speaker_key"]
+            summary = f"Assigned a line to {text}"
+            statements.append(("""UPDATE segments SET speaker_key = ?, speaker = ?, speaker_change = 0, speaker_locked = 1
+                                  WHERE session_id = ? AND id = ?""", (to_key, text, session_id, segment_id)))
+            # A numbered speaker left with no lines and no user-given name disappears (undo restores it).
+            if old in rows and old != to_key and not rows[old]["name_confirmed"]:
+                left = self._conn.execute("SELECT COUNT(*) FROM segments WHERE session_id = ? AND speaker_key = ? AND id != ?",
+                                          (session_id, old, segment_id)).fetchone()[0]
+                if left == 0:
+                    statements.append(("DELETE FROM session_speakers WHERE session_id = ? AND speaker_key = ?", (session_id, old)))
+            self._tx([*statements, *self._log_statements(session_id, summary, snap)])
+        return summary
+
+    def undo_speaker_edit(self, session_id: str) -> str:
+        """Revert the most recent speaker correction of this session. Survives application restarts."""
+        with self._lock:
+            edit = self._conn.execute("SELECT id, summary, payload FROM speaker_edits WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                                      (session_id,)).fetchone()
+            if edit is None:
+                raise ApiError(404, "NOTHING_TO_UNDO", "There is no speaker change to undo.")
+            snap = json.loads(edit["payload"])
+            statements: list[tuple[str, tuple[Any, ...]]] = [("DELETE FROM session_speakers WHERE session_id = ?", (session_id,))]
+            for r in snap["speakers"]:
+                statements.append(("""INSERT INTO session_speakers (session_id, speaker_key, label, display_name, name_confirmed,
+                                          color_index, first_ms) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                   (session_id, r["speaker_key"], r["label"], r["display_name"], r["name_confirmed"],
+                                    r["color_index"], r["first_ms"])))
+            for s in snap["segments"]:
+                statements.append(("""UPDATE segments SET speaker_key = ?, speaker = ?, speaker_change = ?, speaker_locked = ?
+                                      WHERE session_id = ? AND id = ?""",
+                                   (s["speaker_key"], s["speaker"], s["speaker_change"], s["speaker_locked"], session_id, s["id"])))
+            statements.append(("DELETE FROM speaker_edits WHERE id = ?", (edit["id"],)))
+            self._tx(statements)
+        return edit["summary"]
+
     def prune_speakers(self, session_id: str) -> None:
         """Drop speaker rows no segment uses any more, unless the user named them."""
         self._tx([("""DELETE FROM session_speakers WHERE session_id = ? AND name_confirmed = 0 AND speaker_key NOT IN
@@ -395,6 +610,7 @@ class Repository:
             self._tx([
                 ("DELETE FROM session_search WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM notes WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM speaker_edits WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM session_speakers WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM segments WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM sessions WHERE id = ?", (session_id,)),
