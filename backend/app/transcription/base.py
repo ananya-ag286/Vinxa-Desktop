@@ -76,4 +76,5 @@ class SttProvider(Protocol):
 
     def create_stream(self, source: Source, language: str, on_result: ResultHandler,
                       on_failure: FailureHandler, on_activity: ActivityHandler | None = None,
-                      on_gap: GapHandler | None = None, request_id: str | None = None) -> SttStream: ...
+                      on_gap: GapHandler | None = None, request_id: str | None = None,
+                      min_silence_ms: int | None = None) -> SttStream: ...

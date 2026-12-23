@@ -1,0 +1,5 @@
+# OPTIONAL: experimental remote speaker separation (Phase 1.2). Not needed for normal recording.
+# Verified on Windows 11 x64, CPython 3.14.0 (2026-12-23). Apache-2.0. CPU only; no PyTorch or CUDA.
+# Pulls sherpa-onnx-core==2.0.4 (bundles ONNX Runtime).
+-r requirements.txt
+sherpa-onnx==2.0.4

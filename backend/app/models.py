@@ -38,6 +38,21 @@ class Segment(BaseModel):
     text: str
     confidence: float | None = None
     language_detected: str | None = None
+    # Experimental speaker separation (Phase 1.2). None/False in normal sessions.
+    # speaker_key: "you" | "remote-N" | "unknown" | "remote" (fallback) | "pending" (label not ready yet)
+    speaker_key: str | None = None
+    speaker_change: bool = False   # this phrase's audio likely holds more than one voice (text not split)
+    speaker_locked: bool = False   # assigned by the user; automatic correction never changes it
+
+
+class SessionSpeaker(BaseModel):
+    """A session-scoped speaker reference (no voice data). Names are set only by the user (Step C)."""
+    speaker_key: str
+    label: str                     # "Remote 1", "Unknown Speaker", ...
+    display_name: str | None = None
+    name_confirmed: bool = False
+    color_index: int
+    first_ms: int
 
 
 class Interim(BaseModel):
@@ -69,6 +84,7 @@ class Session(BaseModel):
     stt_provider: str
     notes_provider: str | None
     segment_count: int = 0
+    speaker_separation: bool = False  # experimental speaker separation was used for this session
 
 
 class EvidenceStatement(BaseModel):
@@ -146,6 +162,9 @@ class SettingsPatch(Strict):
     language: Language | None = None
     language_manual: bool | None = None  # True only when chosen in Settings > Advanced
     default_mode: Literal["online"] | None = None
+    # Experimental speaker separation; accepted only in builds started with VINXA_EXPERIMENTAL_SPEAKERS=1
+    # (not exposed to the renderer until the consent UI exists, Phase 1.2 Step C).
+    speaker_separation: bool | None = None
 
 
 class RestartAudioRequest(Strict):

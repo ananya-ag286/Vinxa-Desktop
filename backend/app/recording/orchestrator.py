@@ -23,6 +23,8 @@ from ..events import EventHub
 from ..models import (ApiErrorDetail, ConsentRequest, Interim, RecordingState, Segment, Snapshot, Source,
                       StartRequest)
 from ..storage.repository import Repository, utc_now
+from ..speakers import EngineUnavailable, LabelResult, SessionSpeakers, SpeakerService
+from ..speakers.separator import FALLBACK_KEY, FALLBACK_LABEL, PENDING_KEY
 from ..transcription.base import SttFailure, SttProvider, SttResult, SttStream
 
 log = logging.getLogger("vinxa.recording")
@@ -39,6 +41,10 @@ RECOVERY_DELAY_S = 1.0
 QUIET_DBFS = -60.0         # below this the computer audio is too quiet to transcribe
 QUIET_HINT_S = 20.0
 SOURCES: tuple[Source, ...] = ("mic", "system")
+# Experimental speaker separation (Phase 1.2), owner-approved values.
+SPEAKER_LABEL_WAIT_S = 0.25      # a caption waits at most this long for its speaker label
+SEPARATION_SILENCE_MS = 400      # remote-stream end-of-phrase silence, only in separation sessions
+CORRECTION_TIMEOUT_S = 5.0
 
 
 @dataclass
@@ -84,12 +90,16 @@ class ActiveSession:
     offsets: dict[tuple[str, int], int] = field(default_factory=dict)
     utterance_n: dict[str, int] = field(default_factory=dict)
     final_count: int = 0
+    separation: bool = False                       # experimental speaker separation for this session
+    speakers: SessionSpeakers | None = None        # its RAM-only processor (None after stop/failure)
+    remote_starts: dict[str, int] = field(default_factory=dict)  # remote segment id -> start_ms
+    speakers_notified: bool = False
 
 
 class Orchestrator:
     def __init__(self, repo: Repository, hub: EventHub, devices: DeviceProvider, stt: SttProvider | None,
                  on_session_saved: Callable[[str], None], notes_provider_name: str | None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, speakers: SpeakerService | None = None) -> None:
         self.repo = repo
         self.hub = hub
         self.devices = devices
@@ -107,6 +117,7 @@ class Orchestrator:
         self._failing = False
         self._recovering = False
         self.output_volume: dict | None = None
+        self.speakers = speakers
 
     # ------------------------------------------------------------------ helpers
     def _elapsed_ms(self) -> int:
@@ -200,20 +211,29 @@ class Orchestrator:
             mic_name = self._device_name("mic", req.mic_device_id, scan)
             system_name = self._device_name("system", req.system_device_id, scan)
             title = (req.title or "").strip() or f"Meeting {datetime.now().strftime('%d %b %Y, %H:%M')}"
+            separation, speakers_error = await self._separation_wanted()
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
                 consent_at=receipt.accepted_at, mic_device_id=req.mic_device_id, mic_name=mic_name,
                 system_device_id=req.system_device_id, system_name=system_name, stt_provider=self.stt.name,
-                notes_provider=self.notes_provider_name)
+                notes_provider=self.notes_provider_name, speaker_separation=separation)
             self._loop = asyncio.get_running_loop()
             self.active = ActiveSession(id=session_id, mic_device_id=req.mic_device_id,
                                         system_device_id=req.system_device_id, mic_name=mic_name,
                                         system_name=system_name, language=req.language, started_mono=self.clock())
+            if separation and self.speakers is not None:
+                self.active.separation = True
+                self.active.speakers = self.speakers.create_session()
+                self.hub.emit("speakers.status", session_id, {"state": "active", "message": None})
+            elif speakers_error:
+                self.hub.emit("speakers.status", session_id, {"state": "unavailable", "message": speakers_error})
             self.error = None
             self._set_state("starting")
             try:
                 await self._open_epoch()
             except Exception as exc:
+                if self.active is not None:
+                    await self._finish_speakers(self.active, correct=False)
                 self.active = None
                 self.repo.delete_session(session_id)  # nothing was captured; leave no empty record
                 self._set_state("idle")
@@ -232,6 +252,8 @@ class Orchestrator:
                 raise invalid_state()
             self._set_state("pausing")
             await self._close_epoch(graceful=True)
+            if a.speakers is not None:
+                a.speakers.clear_audio()  # nothing is captured while paused; drop the buffered audio too
             a.paused_since = self.clock()
             self.repo.update_session(a.id, status="paused")
             self._set_state("paused")
@@ -353,6 +375,8 @@ class Orchestrator:
                 raise invalid_state()
             self._set_state("stopping")
             await self._close_epoch(graceful=True)
+            if self.active is not None:
+                await self._finish_speakers(self.active, correct=True)
             self._finalize_session(partial_reason=None)
             self._set_state("idle")
 
@@ -370,6 +394,7 @@ class Orchestrator:
                 return
             self.state = "stopping"
             await self._close_epoch(graceful=True, timeout_s=3.0)
+            await self._finish_speakers(self.active, correct=False)
             self._finalize_session(partial_reason="The app closed while recording.")
             self.state = "idle"
 
@@ -402,6 +427,7 @@ class Orchestrator:
             return
         log.warning("recording failed: %s", code)
         await self._close_epoch(graceful=False)
+        await self._finish_speakers(self.active, correct=False)
         self.error = ApiErrorDetail(code=code, message=message, retryable=True)
         has_text = self.active.final_count > 0
         session_id = self.active.id
@@ -420,11 +446,14 @@ class Orchestrator:
         captures: list[CaptureSource] = []
         try:
             for source in SOURCES:
+                # Shorter end-of-phrase silence only on the remote stream of speaker-separation sessions
+                # (fewer two-speaker phrases); normal sessions keep the provider default (600 ms).
+                extra = {"min_silence_ms": SEPARATION_SILENCE_MS} if (source == "system" and a.speakers) else {}
                 streams.append(self.stt.create_stream(source, a.language, self._result_handler(source, epoch),
                                                       self._failure_handler(epoch),
                                                       on_activity=self._activity_handler(source, epoch),
                                                       on_gap=self._gap_handler(source, epoch),
-                                                      request_id=f"{a.id}-{source}-{epoch}"))
+                                                      request_id=f"{a.id}-{source}-{epoch}", **extra))
             # Both provider connections open in parallel (~1.3 s each live; sequential doubled start time).
             results = await asyncio.gather(*(s.connect() for s in streams), return_exceptions=True)
             failed = next((r for r in results if isinstance(r, BaseException)), None)
@@ -506,6 +535,8 @@ class Orchestrator:
             rt.diag_peak = max(rt.diag_peak, peak)
             rt.frames += 1
             rt.last_frame_at = self.clock()
+            if rt.source == "system" and a.speakers is not None:
+                a.speakers.feed(pcm, self._elapsed_ms())  # copy into the bounded RAM ring; never blocks
             if not rt.stream.feed(pcm):
                 asyncio.ensure_future(self._fail("AUDIO_BACKLOG",
                                                  "Audio could not be sent fast enough. The recording was stopped."))
@@ -532,8 +563,111 @@ class Orchestrator:
                 return
             # Provider timestamps are relative to the first audio sent on this stream (epoch).
             offset = a.offsets.get((source, epoch), self._elapsed_ms())
+            if source == "system" and result.is_final and a.speakers is not None:
+                await self._apply_remote_final(a, epoch, offset, result)
+                return
             self._apply_result(a, source, epoch, offset, result)
         return handler
+
+    # ------------------------------------------------------------------ experimental speaker separation
+    async def _separation_wanted(self) -> tuple[bool, str | None]:
+        """True when the developer flag and the stored opt-in are on and the engine loads. Never raises."""
+        svc = self.speakers
+        if svc is None or not svc.experimental or not self.repo.get_settings().get("speaker_separation"):
+            return False, None
+        try:
+            await asyncio.to_thread(svc.engine)  # first call verifies and loads the model (off the loop)
+            return True, None
+        except EngineUnavailable as exc:
+            log.warning("speaker separation unavailable; recording with You/Remote labels")
+            return False, f"{exc} Recording continues with You and Remote labels."
+        except Exception:
+            log.exception("speaker engine failed to load")
+            return False, "Speaker separation could not start. Recording continues with You and Remote labels."
+
+    async def _apply_remote_final(self, a: ActiveSession, epoch: int, offset_ms: int, r: SttResult) -> None:
+        """Store a remote final with its speaker label, waiting at most SPEAKER_LABEL_WAIT_S for it.
+        Gnani gives no word timestamps, so the phrase text is never split between speakers."""
+        assert a.speakers is not None
+        key = f"system:{epoch}"
+        a.utterance_n["system"] = a.utterance_n.get("system", 0) + 1
+        cleared = a.interims.pop(key, None)
+        start_ms = offset_ms + int(r.start_s * 1000)
+        end_ms = max(start_ms, offset_ms + int(r.end_s * 1000))
+        segment_id = str(uuid.uuid4())
+        fut = a.speakers.request_label(segment_id, start_ms, end_ms)
+        res: LabelResult | None = None
+        try:
+            res = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(fut)), SPEAKER_LABEL_WAIT_S)
+        except (asyncio.TimeoutError, TimeoutError):
+            res = None  # show the caption now; the label follows as segment.speaker_updated
+        except Exception:
+            res = LabelResult(FALLBACK_KEY, FALLBACK_LABEL, failed=True)
+        if res is not None:
+            self._note_speaker(a, res, start_ms)
+            spk_key, spk_text, change = res.key, self.repo.speaker_display(a.id, res.key, res.label), res.speaker_change
+        else:
+            spk_key, spk_text, change = PENDING_KEY, FALLBACK_LABEL, False
+        segment = Segment(id=segment_id, session_id=a.id, source="system", speaker=spk_text, stream_epoch=epoch,
+                          start_ms=start_ms, end_ms=end_ms, text=r.text, confidence=r.confidence,
+                          language_detected=r.language, speaker_key=spk_key, speaker_change=change)
+        if not self.repo.insert_segment(segment, f"system:{epoch}:{r.result_key}:0"):
+            return
+        a.final_count += 1
+        a.remote_starts[segment_id] = start_ms
+        self.hub.emit("transcript.final", a.id, {"segment": segment.model_dump(),
+                                                 "clears_utterance_id": cleared.utterance_id if cleared else None})
+        if res is None and self._loop is not None:
+            loop, session_id = self._loop, a.id
+            fut.add_done_callback(lambda f: loop.call_soon_threadsafe(self._apply_late_label, a, session_id,
+                                                                     segment_id, start_ms, f))
+
+    def _note_speaker(self, a: ActiveSession, res: LabelResult, start_ms: int) -> None:
+        if res.failed:
+            if not a.speakers_notified:
+                a.speakers_notified = True
+                self.hub.emit("speakers.status", a.id, {"state": "unavailable", "message":
+                              "Speaker separation stopped. New lines use the Remote label; recording continues."})
+            return
+        self.repo.ensure_speaker(a.id, res.key, res.label, start_ms)
+
+    def _apply_late_label(self, a: ActiveSession, session_id: str, segment_id: str, start_ms: int, fut) -> None:
+        try:
+            res: LabelResult = fut.result()
+        except Exception:
+            res = LabelResult(FALLBACK_KEY, FALLBACK_LABEL, failed=True)
+        self._note_speaker(a, res, start_ms)
+        key, label = (FALLBACK_KEY, FALLBACK_LABEL) if res.failed else (res.key, res.label)
+        if self.repo.assign_segment_speaker(session_id, segment_id, key, label, res.speaker_change):
+            self.hub.emit("segment.speaker_updated", session_id, {
+                "segment_id": segment_id, "speaker_key": key, "speaker": self.repo.speaker_display(session_id, key, label),
+                "speaker_change": res.speaker_change})
+
+    async def _finish_speakers(self, a: ActiveSession, correct: bool) -> None:
+        """Stop speaker processing for the session: drain, optionally correct labels, release all
+        audio and embeddings. Bounded; failures only mean the live labels stay. Lock held by caller."""
+        sp = a.speakers
+        if sp is None:
+            return
+        a.speakers = None
+        try:
+            await asyncio.to_thread(sp.close)
+            if correct and not sp.failed:
+                locked = self.repo.locked_segment_ids(a.id)
+                changes = await asyncio.wait_for(asyncio.to_thread(sp.correct, locked), CORRECTION_TIMEOUT_S)
+                for segment_id, res in changes.items():
+                    self.repo.ensure_speaker(a.id, res.key, res.label, a.remote_starts.get(segment_id, 0))
+                    if self.repo.assign_segment_speaker(a.id, segment_id, res.key, res.label, res.speaker_change):
+                        self.hub.emit("segment.speaker_updated", a.id, {
+                            "segment_id": segment_id, "speaker_key": res.key,
+                            "speaker": self.repo.speaker_display(a.id, res.key, res.label),
+                            "speaker_change": res.speaker_change})
+                self.repo.prune_speakers(a.id)
+        except Exception:
+            log.exception("speaker correction failed; keeping live labels")
+        finally:
+            sp.release()
+            a.remote_starts.clear()
 
     def _activity_handler(self, source: Source, epoch: int):
         async def handler(activity: str) -> None:
@@ -574,12 +708,14 @@ class Orchestrator:
             return
         a.utterance_n[source] = rt_n + 1
         cleared = a.interims.pop(key, None)
+        separation = a.separation
         for index, (speaker_n, text, start_s, end_s, conf) in enumerate(_split_by_speaker(r, source)):
             segment = Segment(id=str(uuid.uuid4()), session_id=a.id, source=source,
                               speaker=self._speaker(source, speaker_n), stream_epoch=epoch,
                               start_ms=offset_ms + int(start_s * 1000),
                               end_ms=max(offset_ms + int(start_s * 1000), offset_ms + int(end_s * 1000)),
-                              text=text, confidence=conf, language_detected=r.language)
+                              text=text, confidence=conf, language_detected=r.language,
+                              speaker_key="you" if (separation and source == "mic") else None)
             if self.repo.insert_segment(segment, f"{source}:{epoch}:{r.result_key}:{index}"):
                 a.final_count += 1
                 clears = cleared.utterance_id if (cleared is not None and index == 0) else None

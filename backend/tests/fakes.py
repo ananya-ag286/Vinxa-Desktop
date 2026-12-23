@@ -31,9 +31,10 @@ class FakeCapture:
         self.provider.opened.append(self.source)
         self.provider.open_count += 1
 
-    def push(self, seconds: float = 0.1, rms: float = 0.2) -> None:
+    def push(self, seconds: float = 0.1, rms: float = 0.2, value: int = 1) -> None:
+        """Push constant-valued PCM. `value` doubles as a synthetic 'voice' for FakeSpeakerEngine."""
         if self.alive and self.on_frame:
-            self.on_frame(b"\x01\x00" * int(16000 * seconds), rms, rms)
+            self.on_frame(int(value).to_bytes(2, "little", signed=True) * int(16000 * seconds), rms, rms)
 
     def is_alive(self) -> bool:
         return self.alive and not self.provider.dead.get(self.source, False)
@@ -112,10 +113,10 @@ class FakeStream:
             position = self.provider.positions.get(self.source, 0)
             if position >= len(lines):
                 break
-            text, speaker = lines[position]
+            text, speaker, *rest = lines[position]
             start = self._emitted * self.provider.bytes_per_line / BYTES_PER_SECOND
-            end = start + 1.0
-            words = tuple(Word(w, start, end, speaker) for w in text.split())
+            end = start + (rest[0] if rest else self.provider.line_seconds)
+            words = tuple(Word(w, start, end, speaker) for w in text.split()) if self.provider.word_speakers else ()
             asyncio.get_running_loop().create_task(self._emit(text, start, end, words))
             self._emitted += 1
             self.provider.positions[self.source] = position + 1
@@ -142,6 +143,8 @@ class ScriptedSttProvider:
     """Deterministic STT: emits scripted lines per source after N bytes of audio."""
     script: dict[str, list[tuple[str, int | None]]] = field(default_factory=dict)
     bytes_per_line: int = BYTES_PER_SECOND // 2
+    line_seconds: float = 1.0          # phrase length (a script line may override it as a 3rd item)
+    word_speakers: bool = True         # emit per-word speaker ids (fake diarization)
     duplicate_finals: bool = False
     connect_error: Exception | None = None
     overflow_bytes: int = 10**9
@@ -152,11 +155,49 @@ class ScriptedSttProvider:
     bytes_by_source: dict[str, int] = field(default_factory=dict)
     languages: list[str] = field(default_factory=list)
     positions: dict[str, int] = field(default_factory=dict)
+    silences: list[tuple[str, int | None]] = field(default_factory=list)  # (source, min_silence_ms) per stream
 
     def create_stream(self, source, language, on_result, on_failure, on_activity=None, on_gap=None,
-                      request_id=None) -> FakeStream:
+                      request_id=None, min_silence_ms=None) -> FakeStream:
         self.languages.append(language)
+        self.silences.append((source, min_silence_ms))
         return FakeStream(self, source, on_result, on_failure, on_activity, on_gap)
+
+
+class FakeSpeakerEngine:
+    """Deterministic 'voice' embedding: each int16 sample value is a voice; a window's embedding is the
+    sample-share-weighted sum of fixed random unit vectors (so mixed windows sit between two voices)."""
+    dim = 16
+
+    def __init__(self, delay_s: float = 0.0, fail_after: int | None = None) -> None:
+        import numpy as np
+        self._np = np
+        self._basis: dict[int, object] = {}
+        self._rng = np.random.default_rng(7)
+        self.delay_s = delay_s
+        self.fail_after = fail_after
+        self.calls = 0
+
+    def _vec(self, v: int):
+        if v not in self._basis:
+            b = self._rng.standard_normal(self.dim)
+            self._basis[v] = b / self._np.linalg.norm(b)
+        return self._basis[v]
+
+    def embed(self, audio):
+        import time as _t
+        from app.speakers import EngineUnavailable
+        np = self._np
+        self.calls += 1
+        if self.fail_after is not None and self.calls > self.fail_after:
+            raise EngineUnavailable("fake engine failure")
+        if self.delay_s:
+            _t.sleep(self.delay_s)
+        vals, counts = np.unique(np.round(np.asarray(audio) * 32768).astype(int), return_counts=True)
+        e = sum(c * self._vec(int(v)) for v, c in zip(vals, counts) if v != 0)
+        if isinstance(e, int):
+            e = self._vec(0)
+        return (e / np.linalg.norm(e)).astype(np.float32)
 
 
 class FakeNotesProvider:

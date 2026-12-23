@@ -35,13 +35,15 @@ from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
 from .recording.orchestrator import NOTICE_VERSION, Orchestrator
 from .services.export import suggested_filename, to_markdown
+from .speakers import SpeakerService
 from .storage.repository import Repository, utc_now
 from .transcription.base import SttProvider
 from .transcription.gnani import LANGUAGES, GnaniProvider
 
 log = logging.getLogger("vinxa")
 
-DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "auto", "default_mode": "online"}
+DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "auto", "default_mode": "online",
+                    "speaker_separation": False}
 
 
 class LocalAuthMiddleware:
@@ -87,11 +89,12 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
 
 def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | None,
                notes_provider: NotesProvider | None, token: str,
-               allowed_hosts: set[str] | None = None) -> FastAPI:
+               allowed_hosts: set[str] | None = None, speakers: SpeakerService | None = None) -> FastAPI:
     hub = EventHub()
     notes = NotesService(repo, hub, notes_provider)
     orch = Orchestrator(repo, hub, devices, stt, on_session_saved=notes.enqueue,
-                        notes_provider_name=notes_provider.name if notes_provider else None)
+                        notes_provider_name=notes_provider.name if notes_provider else None, speakers=speakers)
+    speakers_available = bool(speakers and speakers.experimental)
 
     def recover() -> None:
         for s in repo.sessions_with_status(("recording", "paused")):
@@ -161,7 +164,9 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
                                  "diarization": bool(caps and caps.diarization),
                                  "word_timestamps": bool(caps and caps.word_timestamps)},
                 "notes_provider": notes_provider.name if notes_provider else None,
-                "notice_version": NOTICE_VERSION, "replay_mode": devices.is_replay, "issues": issues}
+                "notice_version": NOTICE_VERSION, "replay_mode": devices.is_replay, "issues": issues,
+                "speaker_separation": {"experimental": True, "available": speakers_available,
+                                       "model_installed": bool(speakers and speakers.model_installed)}}
 
     @app.get(f"{api}/devices")
     async def list_devices():
@@ -181,6 +186,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         if not s.get("language_manual"):
             s["language"] = "auto"
         s["language_manual"] = bool(s.get("language_manual"))
+        # Experimental speaker separation is effective only in builds started with the developer flag.
+        s["speaker_separation"] = bool(s.get("speaker_separation")) and speakers_available
         return s
 
     @app.get(f"{api}/settings")
@@ -195,6 +202,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             raise ApiError(409, "RECORDING_ACTIVE", "Settings cannot change while recording.")
         if patch.get("language") == "auto":
             patch["language_manual"] = False
+        if patch.get("speaker_separation") and not speakers_available:
+            raise ApiError(409, "SPEAKERS_UNAVAILABLE", "Speaker separation is not available in this version.")
         repo.set_settings(patch)
         return settings_view()
 
@@ -388,7 +397,9 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(3)
     devices, stt, notes_provider = build_providers(config, args.dev)
     repo = Repository(config.data_dir / "vinxa.db")
-    app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token)
+    speakers = SpeakerService(config.speaker_model_path, config.speakers_experimental)
+    app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token,
+                     speakers=speakers)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))

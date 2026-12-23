@@ -86,6 +86,10 @@ export interface Segment {
   text: string;
   confidence: number | null;
   language_detected: string | null;
+  // Experimental speaker separation (Phase 1.2 Step A; no UI yet). null/false in normal sessions.
+  speaker_key?: string | null; // "you" | "remote-N" | "unknown" | "remote" | "pending"
+  speaker_change?: boolean; // the phrase likely holds more than one voice (text is never split)
+  speaker_locked?: boolean; // assigned by the user; automatic correction never changes it
 }
 
 export interface Interim {
@@ -117,6 +121,7 @@ export interface Session {
   stt_provider: string;
   notes_provider: string | null;
   segment_count: number;
+  speaker_separation?: boolean;
 }
 
 export interface EvidenceStatement {
@@ -181,6 +186,7 @@ export interface Settings {
   language: Language;
   language_manual?: boolean;
   default_mode: Mode;
+  speaker_separation?: boolean; // read-only for the renderer until the consent UI (Step C) exists
 }
 
 export interface SessionListItem {

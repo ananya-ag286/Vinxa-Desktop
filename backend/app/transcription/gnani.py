@@ -91,7 +91,8 @@ class GnaniProvider:
         self.url = url
         self.rotate_after_s = rotate_after_s
 
-    def headers(self, source: Source, language: str, request_id: str) -> dict[str, str]:
+    def headers(self, source: Source, language: str, request_id: str,
+                min_silence_ms: int | None = None) -> dict[str, str]:
         code, fmt = LANGUAGES.get(language, LANGUAGES["en"])
         return {
             "x-api-key-id": self._api_key,
@@ -102,15 +103,15 @@ class GnaniProvider:
             "x-api-request-id": request_id,
             "x-idle-timeout-sec": "900",
             "x-vad-threshold": VAD_THRESHOLD[source],
-            "x-min-silence-ms": str(MIN_SILENCE_MS),
+            "x-min-silence-ms": str(min_silence_ms or MIN_SILENCE_MS),
             "x-max-speech-s": "15",
         }
 
     def create_stream(self, source: Source, language: str, on_result: ResultHandler, on_failure: FailureHandler,
                       on_activity: ActivityHandler | None = None, on_gap: GapHandler | None = None,
-                      request_id: str | None = None) -> "GnaniStream":
+                      request_id: str | None = None, min_silence_ms: int | None = None) -> "GnaniStream":
         return GnaniStream(self, source, language, on_result, on_failure, on_activity, on_gap,
-                           request_id or f"vinxa-{source}-{int(time.time())}")
+                           request_id or f"vinxa-{source}-{int(time.time())}", min_silence_ms)
 
 
 @dataclass
@@ -134,8 +135,11 @@ class _Conn:
 class GnaniStream:
     def __init__(self, provider: GnaniProvider, source: Source, language: str, on_result: ResultHandler,
                  on_failure: FailureHandler, on_activity: ActivityHandler | None, on_gap: GapHandler | None,
-                 request_id: str) -> None:
+                 request_id: str, min_silence_ms: int | None = None) -> None:
         self.provider = provider
+        # End-of-phrase silence for this stream: 600 ms normally, 400 ms only for the remote stream of
+        # experimental speaker-separation sessions. Also used to derive phrase end times.
+        self.min_silence_ms = min_silence_ms or MIN_SILENCE_MS
         self.source = source
         self.language = language
         self._on_result = on_result
@@ -230,7 +234,7 @@ class GnaniStream:
         raise AssertionError("unreachable")
 
     async def _handshake(self, request_id: str, base_bytes: int) -> _Conn:
-        headers = self.provider.headers(self.source, self.language, request_id)
+        headers = self.provider.headers(self.source, self.language, request_id, self.min_silence_ms)
         try:
             ws = await websockets.connect(self.provider.url, additional_headers=headers, open_timeout=CONNECT_TIMEOUT_S,
                                           ping_interval=20, ping_timeout=20, max_size=1 << 20)
@@ -480,7 +484,7 @@ class GnaniStream:
             end_bytes, latency_s = conn.end_mark, 0.0
         else:
             end_bytes, latency_s = conn.sent_bytes, num("latency")
-        silence_s = 0.0 if conn.end_by_commit else MIN_SILENCE_MS / 1000
+        silence_s = 0.0 if conn.end_by_commit else self.min_silence_ms / 1000
         uid = msg.get("utterance_id")
         start_bytes = conn.start_marks.pop(str(uid), None) if uid else None
         if start_bytes is None and conn.start_fifo:

@@ -46,13 +46,13 @@ def harness(tmp_path):
 
     clients = []
 
-    def make(stt=None, notes=None, devices=None, db_name="vinxa.db"):
+    def make(stt=None, notes=None, devices=None, db_name="vinxa.db", speakers=None):
         repo = Repository(tmp_path / db_name)
         devices = devices or FakeDeviceProvider()
         stt = stt if stt is not None else ScriptedSttProvider()
         notes = notes if notes is not None else FakeNotesProvider()
         app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes, token=TOKEN,
-                         allowed_hosts={"testserver"})
+                         allowed_hosts={"testserver"}, speakers=speakers)
         client = TestClient(app)
         client.headers.update({"Authorization": f"Bearer {TOKEN}"})
         client.__enter__()

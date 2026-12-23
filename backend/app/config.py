@@ -53,6 +53,10 @@ class Config:
     # Developer-only replay sources. Never honored in packaged builds (Electron does not pass them).
     dev_replay_mic: Path | None = None
     dev_replay_system: Path | None = None
+    # Experimental speaker separation (Phase 1.2 Step A): off unless VINXA_EXPERIMENTAL_SPEAKERS=1.
+    # The model is never downloaded automatically; Step B adds a user-confirmed download.
+    speakers_experimental: bool = False
+    speaker_model_path: Path | None = None
 
     @property
     def online_ready(self) -> bool:
@@ -106,4 +110,8 @@ def load_config(data_dir: str | None = None, env: dict[str, str] | None = None,
         log_level=(get("VINXA_LOG_LEVEL") or "INFO").upper(),
         dev_replay_mic=Path(replay_mic) if replay_mic else None,
         dev_replay_system=Path(replay_sys) if replay_sys else None,
+        speakers_experimental=get("VINXA_EXPERIMENTAL_SPEAKERS") == "1",
+        speaker_model_path=Path(get("VINXA_SPEAKER_MODEL") or
+                                resolved_dir / "models" / "speakers" /
+                                "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     )

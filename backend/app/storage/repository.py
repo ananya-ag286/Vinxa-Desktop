@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..models import Notes, Segment, Session
+from ..models import Notes, Segment, Session, SessionSpeaker
 
 SNIPPET_START = "\u0002"
 SNIPPET_END = "\u0003"
@@ -75,6 +75,25 @@ MIGRATIONS: list[str] = [
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE VIRTUAL TABLE session_search USING fts5(
         session_id UNINDEXED, title, transcript, notes, tokenize = 'unicode61 remove_diacritics 2'
+    );
+    """,
+    # v2 (Phase 1.2 Step A): experimental speaker separation. Additive and backward compatible: existing
+    # rows get NULL / 0 defaults and keep their You/Remote labels. No audio and no voice data is stored:
+    # only the speaker key, the label text and user-entered names.
+    """
+    ALTER TABLE sessions ADD COLUMN speaker_separation INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE segments ADD COLUMN speaker_key TEXT;
+    ALTER TABLE segments ADD COLUMN speaker_change INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE segments ADD COLUMN speaker_locked INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE session_speakers (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        speaker_key TEXT NOT NULL,
+        label TEXT NOT NULL,
+        display_name TEXT,
+        name_confirmed INTEGER NOT NULL DEFAULT 0,
+        color_index INTEGER NOT NULL,
+        first_ms INTEGER NOT NULL,
+        PRIMARY KEY (session_id, speaker_key)
     );
     """,
 ]
@@ -149,15 +168,15 @@ class Repository:
     # ---- sessions ----
     def create_session(self, *, title: str, mode: str, language: str, consent_version: str, consent_at: str,
                        mic_device_id: str, mic_name: str, system_device_id: str, system_name: str,
-                       stt_provider: str, notes_provider: str | None) -> str:
+                       stt_provider: str, notes_provider: str | None, speaker_separation: bool = False) -> str:
         session_id = str(uuid.uuid4())
         self._tx([(
             """INSERT INTO sessions (id, title, mode, language, created_at, status, notes_status,
                    consent_version, consent_at, mic_device_id, mic_name, system_device_id, system_name,
-                   stt_provider, notes_provider)
-               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   stt_provider, notes_provider, speaker_separation)
+               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (session_id, title, mode, language, utc_now(), consent_version, consent_at, mic_device_id,
-             mic_name, system_device_id, system_name, stt_provider, notes_provider),
+             mic_name, system_device_id, system_name, stt_provider, notes_provider, int(speaker_separation)),
         )])
         return session_id
 
@@ -182,7 +201,7 @@ class Repository:
             notes_status=row["notes_status"], notes_error=row["notes_error"],
             partial_reason=row["partial_reason"], mic_name=row["mic_name"], system_name=row["system_name"],
             stt_provider=row["stt_provider"], notes_provider=row["notes_provider"],
-            segment_count=row["segment_count"],
+            segment_count=row["segment_count"], speaker_separation=bool(row["speaker_separation"]),
         )
 
     _SESSION_SELECT = """SELECT s.*, (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count
@@ -241,13 +260,73 @@ class Repository:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT OR IGNORE INTO segments (id, session_id, source, speaker, stream_epoch, start_ms,
-                       end_ms, text, confidence, language_detected, result_key, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       end_ms, text, confidence, language_detected, result_key, created_at, speaker_key,
+                       speaker_change, speaker_locked)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (segment.id, segment.session_id, segment.source, segment.speaker, segment.stream_epoch,
                  segment.start_ms, segment.end_ms, segment.text, segment.confidence, segment.language_detected,
-                 result_key, utc_now()),
+                 result_key, utc_now(), segment.speaker_key, int(segment.speaker_change), int(segment.speaker_locked)),
             )
             return cur.rowcount == 1
+
+    # ---- session speakers (experimental speaker separation; no voice data) ----
+    def ensure_speaker(self, session_id: str, speaker_key: str, label: str, first_ms: int) -> None:
+        with self._lock:
+            n = self._conn.execute("SELECT COUNT(*) FROM session_speakers WHERE session_id = ?",
+                                   (session_id,)).fetchone()[0]
+            self._conn.execute(
+                """INSERT OR IGNORE INTO session_speakers (session_id, speaker_key, label, color_index, first_ms)
+                   VALUES (?, ?, ?, ?, ?)""", (session_id, speaker_key, label, n, first_ms))
+
+    def list_speakers(self, session_id: str) -> list[SessionSpeaker]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM session_speakers WHERE session_id = ? ORDER BY first_ms, speaker_key",
+                                      (session_id,)).fetchall()
+        return [SessionSpeaker(speaker_key=r["speaker_key"], label=r["label"], display_name=r["display_name"],
+                               name_confirmed=bool(r["name_confirmed"]), color_index=r["color_index"],
+                               first_ms=r["first_ms"]) for r in rows]
+
+    def speaker_display(self, session_id: str, speaker_key: str, label: str) -> str:
+        """Text shown for a key: the user's confirmed name if any, else the automatic label."""
+        with self._lock:
+            r = self._conn.execute("""SELECT display_name, name_confirmed FROM session_speakers
+                                      WHERE session_id = ? AND speaker_key = ?""", (session_id, speaker_key)).fetchone()
+        return r["display_name"] if (r and r["name_confirmed"] and r["display_name"]) else label
+
+    def set_speaker_name(self, session_id: str, speaker_key: str, display_name: str | None) -> None:
+        """User-confirmed name for a session speaker (used by Step C UI and tests)."""
+        name = (display_name or "").strip()[:60] or None
+        self._tx([
+            ("UPDATE session_speakers SET display_name = ?, name_confirmed = ? WHERE session_id = ? AND speaker_key = ?",
+             (name, int(name is not None), session_id, speaker_key)),
+            ("""UPDATE segments SET speaker = COALESCE(?, (SELECT label FROM session_speakers
+                       WHERE session_id = ? AND speaker_key = ?)) WHERE session_id = ? AND speaker_key = ?""",
+             (name, session_id, speaker_key, session_id, speaker_key)),
+        ])
+
+    def assign_segment_speaker(self, session_id: str, segment_id: str, speaker_key: str, label: str,
+                               speaker_change: bool, locked: bool = False) -> bool:
+        """Set a remote segment's speaker. Never touches user-locked segments unless `locked` (a user action)."""
+        text = self.speaker_display(session_id, speaker_key, label)
+        lock_clause = "" if locked else " AND speaker_locked = 0"
+        with self._lock:
+            cur = self._conn.execute(
+                f"""UPDATE segments SET speaker_key = ?, speaker = ?, speaker_change = ?, speaker_locked = ?
+                    WHERE session_id = ? AND id = ? AND source = 'system'{lock_clause}""",
+                (speaker_key, text, int(speaker_change), int(locked), session_id, segment_id))
+            return cur.rowcount == 1
+
+    def locked_segment_ids(self, session_id: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT id FROM segments WHERE session_id = ? AND speaker_locked = 1",
+                                      (session_id,)).fetchall()
+        return {r["id"] for r in rows}
+
+    def prune_speakers(self, session_id: str) -> None:
+        """Drop speaker rows no segment uses any more, unless the user named them."""
+        self._tx([("""DELETE FROM session_speakers WHERE session_id = ? AND name_confirmed = 0 AND speaker_key NOT IN
+                      (SELECT DISTINCT speaker_key FROM segments WHERE session_id = ? AND speaker_key IS NOT NULL)""",
+                   (session_id, session_id))])
 
     def list_segments(self, session_id: str, limit: int | None = None, offset: int = 0) -> tuple[list[Segment], int]:
         with self._lock:
@@ -261,7 +340,9 @@ class Repository:
         return [Segment(id=r["id"], session_id=r["session_id"], source=r["source"], speaker=r["speaker"],
                         stream_epoch=r["stream_epoch"], start_ms=r["start_ms"], end_ms=r["end_ms"],
                         text=r["text"], confidence=r["confidence"],
-                        language_detected=r["language_detected"]) for r in rows], total
+                        language_detected=r["language_detected"], speaker_key=r["speaker_key"],
+                        speaker_change=bool(r["speaker_change"]), speaker_locked=bool(r["speaker_locked"]))
+                for r in rows], total
 
     # ---- notes ----
     def save_notes(self, session_id: str, notes: Notes) -> None:
@@ -314,6 +395,7 @@ class Repository:
             self._tx([
                 ("DELETE FROM session_search WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM notes WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM session_speakers WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM segments WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM sessions WHERE id = ?", (session_id,)),
             ])
