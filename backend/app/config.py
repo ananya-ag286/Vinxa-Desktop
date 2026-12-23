@@ -56,6 +56,7 @@ class Config:
     # Developer-only: use a scripted mock speech provider with the replay devices (never real Gnani, never
     # notes). Honored only together with --dev and replay sources, like the replay devices themselves.
     dev_mock_stt: bool = False
+    dev_mock_script: Path | None = None   # developer smoke only: phrases the mock speech provider returns, per source
 
     @property
     def speaker_models_dir(self) -> Path:
@@ -115,4 +116,5 @@ def load_config(data_dir: str | None = None, env: dict[str, str] | None = None,
         dev_replay_mic=Path(replay_mic) if replay_mic else None,
         dev_replay_system=Path(replay_sys) if replay_sys else None,
         dev_mock_stt=get("VINXA_DEV_MOCK_STT") == "1",
+        dev_mock_script=Path(get("VINXA_DEV_MOCK_SCRIPT")) if get("VINXA_DEV_MOCK_SCRIPT") else None,
     )

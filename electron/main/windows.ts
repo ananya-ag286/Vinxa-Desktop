@@ -107,7 +107,7 @@ export function resetOverlay(win: BrowserWindow | null, prefs: Prefs) {
   if (win && !win.isDestroyed()) win.setBounds(defaultOverlayBounds());
 }
 
-export const CONSENT_TALL_HEIGHT = 480; // when the popup also offers speaker identification
+export const CONSENT_TALL_HEIGHT = 520; // when the popup also offers speaker identification
 export const CONSENT_SIZE = { width: 420, height: 352 }; // fits the default content at 100–150% scaling; body scrolls only when "Change" expands
 
 /**

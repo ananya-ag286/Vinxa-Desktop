@@ -102,6 +102,8 @@ Off by default and experimental: in our tests it labelled about 88% of speech co
 3. Switch on **Offer speaker identification when I start a recording**. Saving this is not consent.
 4. When you start a recording, the consent window shows an extra, unticked box. Tick it to use the feature for that recording only. Voice characteristics are analysed temporarily on your PC, kept only for that recording, never saved and never used to recognise anyone in other meetings. Transcription still uses the online speech service. Tell the participants.
 5. After the meeting, open the session: the **Speakers** panel lets you rename, merge and undo, and clicking a speaker name in the transcript moves that line to someone else. Names show in the transcript, search and Markdown export.
+6. **Possible names.** If someone introduces themselves ("I'm Priya", "my name is Rahul", "main Ananya hoon", "mera naam Rohan hai"), the Speakers panel suggests that name with the phrase it came from. Nothing is renamed until you Accept, Edit or Dismiss it. A name merely mentioned by someone else is never suggested, and two different names for one speaker give no suggestion.
+7. **Notes by speaker.** For these sessions the notes gain a "By speaker" section, speakers on decisions, and an owner for each action item. Ownership that the conversation does not clearly support is shown as "Needs confirmation" or "Unassigned", never guessed. Renaming a speaker updates the notes at once. If you merge speakers or move lines, the notes are marked "may be out of date"; regenerating them sends the transcript to the notes provider again, so Vinxa asks first.
 ## Configuration
 
 Keys are read only by the local Python backend from `.env` in the repository root. `.env` is gitignored; never commit it.
@@ -136,7 +138,7 @@ cd backend; $env:VINXA_HARDWARE_TESTS = "1"; .venv\Scripts\python.exe -m pytest 
 
 # Full desktop app, real Gnani, audio replayed from fixture files, screenshots in test-results\smoke
 # (Developer, no credits) speaker identification smoke with a mock speech provider; downloads the 28 MB model once:
-#   npm run smoke:speakers
+#   npm run smoke:speakers   (3 synthetic remote voices + a local voice, mock providers; stops its own processes)
 npm run smoke:live
 ```
 

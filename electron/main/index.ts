@@ -11,6 +11,7 @@ import {
   type ShortcutStatus, type Snapshot, type CachedDevices, type DeviceList, type Latency,
 } from "../shared/contract";
 import { Backend, BackendError } from "./backend";
+import { prepareFocusRelease, releaseStuckFocus } from "./focus";
 import { Prefs } from "./prefs";
 import * as v from "./validate";
 import {
@@ -28,7 +29,12 @@ protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: t
 // Developer smoke runs get their own profile (single-instance lock, preferences and data are per profile),
 // so they can run next to a normal Vinxa window without touching the user's library.
 const SMOKE_DIR = !app.isPackaged ? process.env.VINXA_SMOKE_DIR : undefined;
-if (SMOKE_DIR) app.setPath("userData", join(SMOKE_DIR, "profile"));
+if (SMOKE_DIR) {
+  app.setPath("userData", join(SMOKE_DIR, "profile"));
+  // Developer smoke only: an uncaught error must be reported in the log, never as a blocking error dialog.
+  process.on("uncaughtException", (e) => process.stdout.write(`[smoke] UNCAUGHT ${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`));
+  process.on("unhandledRejection", (e) => process.stdout.write(`[smoke] UNHANDLED ${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`));
+}
 
 // A second instance must exit before it can start a second backend on the same database.
 if (!app.requestSingleInstanceLock()) {
@@ -103,6 +109,7 @@ function applyEvent(ev: EventEnvelope) {
 }
 
 function onStateChanged() {
+  if (quitting) return; // the windows and tray may already be destroyed while the app shuts down
   const state = snapshot?.state ?? "idle";
   const sessionId = snapshot?.active_session?.id ?? null;
   // Every new recording starts with captions visible, whichever path started it (dashboard, hotkey, tray).
@@ -128,6 +135,7 @@ function showOverlayInactive() {
 
 /** Recording indicator rule: while capture is (or may be) active, either the overlay or the badge is visible. */
 function syncIndicators() {
+  if (quitting) return; // windows may already be destroyed while the app shuts down
   const active = isActive() || snapshot?.state === "error";
   if (active && captionsWanted) {
     showOverlayInactive();
@@ -212,6 +220,7 @@ function requestStartFromAnywhere() {
   consentOpen = true;
   consentOpenId += 1;
   consentOpenedAt = performance.now();
+  prepareFocusRelease(); // compiled while the popup is on screen, used when it closes
   placeConsentWindow(win, consentTall);
   push({ kind: "consent-open", openId: consentOpenId }, [win]);
   win.setAlwaysOnTop(true, "floating"); // in front when it appears; dropped on blur so it never obstructs
@@ -223,9 +232,12 @@ function requestStartFromAnywhere() {
 let consentTall = false;
 function closeConsent() {
   consentOpen = false;
-  if (consentWin && !consentWin.isDestroyed()) {
-    consentWin.setAlwaysOnTop(false);
+  // Touch the window only while it is shown or minimized: changing the z-order of an already hidden window can make
+  // Windows activate it, leaving keyboard focus on a window nobody can see.
+  if (consentWin && !consentWin.isDestroyed() && (consentWin.isVisible() || consentWin.isMinimized())) {
     consentWin.hide();
+    consentWin.setAlwaysOnTop(false); // after hiding: changing the z-order of the active window first can leave focus on it
+    setTimeout(() => releaseStuckFocus(process.pid, SMOKE_DIR ? (r) => process.stdout.write(`[smoke] focus release: ${r}\n`) : undefined), 120); // if Windows left focus on the hidden popup, hand it to the app the user was in
   }
 }
 
@@ -509,6 +521,13 @@ function registerIpc() {
   handle(IPC.reassignSegment, (id, seg, key) =>
     backend.request("POST", `/sessions/${v.sessionId(id)}/segments/${v.segmentId(seg)}/speaker`,
       { speaker_key: v.speakerKey(key, { unknown: true, fresh: true }) }));
+  handle(IPC.listSpeakerSuggestions, (id) => backend.request("GET", `/sessions/${v.sessionId(id)}/speakers/suggestions`));
+  handle(IPC.acceptSpeakerSuggestion, (id, seg, name) =>
+    backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/suggestions/${v.segmentId(seg)}/accept`, { name: v.speakerName(name) }));
+  handle(IPC.dismissSpeakerSuggestion, (id, seg) =>
+    backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/suggestions/${v.segmentId(seg)}/dismiss`, {}));
+  // Sends the transcript to the notes provider again; the renderer asks the user to confirm before calling this.
+  handle(IPC.regenerateNotes, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/notes/regenerate`, { confirmed: true }));
   handle(IPC.undoSpeakerEdit, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/undo`, {}));
   handle(IPC.getSettings, () => backend.request("GET", "/settings"));
   handle(IPC.updateSettings, (patch) => backend.request("PATCH", "/settings", v.settingsPatch(patch)));
@@ -774,9 +793,23 @@ app.whenReady().then(async () => {
       latency: () => latency,
       log: (line) => process.stdout.write(`[smoke] ${line}\n`),
     });
+    // Developer smoke: always end the whole process tree (Electron and the Python service), even if a window or the
+    // backend is slow to close, so no processes are left behind.
     quitting = true;
     process.exitCode = ok ? 0 : 1;
-    app.quit();
+    const code = ok ? 0 : 1;
+    const failsafe = setTimeout(() => {
+      process.stdout.write("[smoke] exit failsafe\n");
+      process.kill(process.pid); // hard stop of this process
+    }, 10_000);
+    globalShortcut.unregisterAll();
+    process.stdout.write("[smoke] stopping backend and exiting\n");
+    void backend.stop().finally(() => {
+      backend.status = "stopped";
+      clearTimeout(failsafe);
+      process.stdout.write("[smoke] exiting\n");
+      app.exit(code);
+    });
   }
 });
 

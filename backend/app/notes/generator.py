@@ -80,8 +80,8 @@ class NotesProvider(Protocol):
     name: str
     model: str
 
-    async def complete(self, system: str, user: str) -> str:
-        """Return the raw JSON string produced by the model."""
+    async def complete(self, system: str, user: str, *, speakers: bool = False) -> str:
+        """Return the raw JSON string produced by the model. `speakers` selects the speaker-aware schema."""
 
 
 class OpenAICompatibleProvider:
@@ -98,13 +98,16 @@ class OpenAICompatibleProvider:
         self.reasoning_effort = reasoning_effort  # Gnani Evon: "none" disables default thinking
         self.max_tokens = max_tokens
 
-    async def complete(self, system: str, user: str) -> str:
+    async def complete(self, system: str, user: str, *, speakers: bool = False) -> str:
+        from .speaker_notes import JSON_OBJECT_HINT, SPEAKER_NOTES_JSON_SCHEMA
         if self.response_format == "json_schema":
-            fmt: dict[str, Any] = {"type": "json_schema",
-                                   "json_schema": {"name": "meeting_notes", "strict": True, "schema": NOTES_JSON_SCHEMA}}
+            fmt: dict[str, Any] = {"type": "json_schema", "json_schema": {
+                "name": "speaker_meeting_notes" if speakers else "meeting_notes", "strict": True,
+                "schema": SPEAKER_NOTES_JSON_SCHEMA if speakers else NOTES_JSON_SCHEMA}}
         else:
             fmt = {"type": "json_object"}
-            system = system + "\n\nRespond with a single JSON object with keys summary, decisions, action_items."
+            system = system + "\n\n" + (JSON_OBJECT_HINT if speakers else
+                                        "Respond with a single JSON object with keys summary, decisions, action_items.")
         body: dict[str, Any] = {"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
                                 "response_format": fmt,
                                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
@@ -282,6 +285,39 @@ def build_chunks(segments: list[Segment]) -> tuple[list[str], dict[str, Segment]
     return chunks, id_map
 
 
+async def generate_speaker_notes(provider: NotesProvider, segments: list[Segment]) -> Notes:
+    """Speaker-aware notes for sessions that used speaker identification (Phase 1.2 Step D)."""
+    from .speaker_notes import SPEAKER_SYSTEM_PROMPT, build_speaker_chunks, id_tables, validate_speaker_output
+    _to_id, pid_to_key = id_tables(segments)
+    chunks, id_map = build_speaker_chunks(segments, CHUNK_CHAR_LIMIT)
+    summary: list[EvidenceStatement] = []
+    contributions: list = []
+    decisions: list[EvidenceStatement] = []
+    actions: list[ActionItem] = []
+    for index, chunk in enumerate(chunks, start=1):
+        part = f" (part {index} of {len(chunks)})" if len(chunks) > 1 else ""
+        user = f"Meeting transcript{part}:\n<transcript>\n{chunk}\n</transcript>"
+        last_error: NotesError | None = None
+        for _attempt in range(2):
+            raw = await provider.complete(SPEAKER_SYSTEM_PROMPT, user, speakers=True)
+            try:
+                result = validate_speaker_output(raw, id_map, pid_to_key)
+                break
+            except NotesError as exc:
+                last_error = exc
+        else:
+            assert last_error is not None
+            raise last_error
+        if result.dropped:
+            log.info("speaker notes: dropped %d ungrounded items", result.dropped)
+        summary += result.summary
+        contributions += result.contributions
+        decisions += result.decisions
+        actions += result.action_items
+    decisions = drop_decisions_that_restate_tasks(decisions, actions)
+    return Notes(provider=provider.name, model=provider.model, generated_at=utc_now(), speaker_aware=True,
+                 summary=summary[:MAX_ITEMS], speaker_contributions=contributions[:MAX_ITEMS * 2],
+                 decisions=decisions[:MAX_ITEMS], action_items=actions[:MAX_ITEMS])
 async def generate_notes(provider: NotesProvider, segments: list[Segment]) -> Notes:
     chunks, id_map = build_chunks(segments)
     summary: list[EvidenceStatement] = []

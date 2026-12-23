@@ -228,6 +228,9 @@ class Orchestrator:
                                "A recording is already in progress." if self.active else
                                "Acknowledge the previous error before starting.")
             receipt = self._consume_receipt(req)
+            rewind = getattr(self.devices, "rewind", None)
+            if rewind is not None:
+                rewind()  # developer replay only: every new recording plays the files from their start
             if self.stt is None:
                 raise ApiError(503, "PROVIDER_NOT_CONFIGURED",
                                "Online transcription is not configured. Add GNANI_API_KEY to .env and restart.")

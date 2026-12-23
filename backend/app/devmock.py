@@ -9,6 +9,8 @@ network call and never transcribes real words; the text is a fixed placeholder.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import struct
 
 from .transcription.base import Capabilities, SttResult
@@ -21,8 +23,9 @@ MAX_PHRASE_S = 15.0         # same cap as the real stream's x-max-speech-s
 
 
 class MockStream:
-    def __init__(self, source, on_result, on_activity, min_silence_ms: int | None) -> None:
+    def __init__(self, source, on_result, on_activity, min_silence_ms: int | None, next_text=None) -> None:
         self.source = source
+        self._next_text = next_text
         self._on_result = on_result
         self._on_activity = on_activity
         self._silence_s = (min_silence_ms or DEFAULT_SILENCE_MS) / 1000
@@ -63,7 +66,8 @@ class MockStream:
             return
         self._n += 1
         who = "microphone" if self.source == "mic" else "computer audio"
-        result = SttResult(is_final=True, text=f"Developer replay phrase {self._n} ({who}).", start_s=start / SR,
+        text = self._next_text(self.source) if self._next_text else None
+        result = SttResult(is_final=True, text=text or f"Developer replay phrase {self._n} ({who}).", start_s=start / SR,
                            end_s=end / SR, result_key=f"mock-{self.source}-{self._n}", language="en-IN")
         self._spawn(self._on_result(result))
         if self._on_activity:
@@ -92,6 +96,56 @@ class MockSttProvider:
     model = "mock"
     capabilities = Capabilities(interim_results=False, diarization=False, word_timestamps=False)
 
+    def __init__(self, script: dict[str, list[str]] | None = None) -> None:
+        # Optional fixed phrases per source. They are used in order within one recording session, also across pauses and
+        # stream restarts, and start again for the next session (developer smoke only).
+        self._script = {k: list(v) for k, v in (script or {}).items()}
+        self._used: dict[tuple[str, str], int] = {}
+    def next_text(self, source: str, session: str = "") -> str | None:
+        i = self._used.get((session, source), 0)
+        self._used[(session, source)] = i + 1
+        phrases = self._script.get(source, [])
+        return phrases[i] if i < len(phrases) else None
     def create_stream(self, source, language, on_result, on_failure, on_activity=None, on_gap=None,
                       request_id=None, min_silence_ms=None) -> MockStream:
-        return MockStream(source, on_result, on_activity, min_silence_ms)
+        session = (request_id or "").rsplit(f"-{source}-", 1)[0]
+        nxt = (lambda src: self.next_text(src, session)) if self._script else None
+        return MockStream(source, on_result, on_activity, min_silence_ms, nxt)
+
+
+class MockNotesProvider:
+    """DEVELOPER-ONLY stand-in for the notes provider in credit-free smoke runs. It reads the prompt lines and builds a
+    small, rule-based answer in the real response format, so the app's grounding and ownership checks run on it. It is
+    not a language model and never makes a network call."""
+    name = "Developer notes (mock)"
+    model = "mock"
+    _LINE = re.compile(r"^\[(S\d+)\] \(\d\d:\d\d\) ([A-Z0-9]+): (.*)$")
+
+    async def complete(self, system: str, user: str, *, speakers: bool = False) -> str:
+        lines = [m.groups() for raw in user.splitlines() if (m := self._LINE.match(raw))]
+        if not lines:
+            return json.dumps({"summary": [], "decisions": [], "action_items": []})
+        first = [sid for sid, _, _ in lines[:2]]
+        summary = [{"text": "The participants discussed the plan.", "evidence_segment_ids": first}]
+        if not speakers:
+            return json.dumps({"summary": summary, "decisions": [], "action_items": []})
+        contributions, decisions, actions = [], [], []
+        seen: dict[str, int] = {}
+        for sid, who, text in lines:
+            if who not in ("UNKNOWN", "REMOTE") and seen.get(who, 0) < 1:
+                seen[who] = 1
+                contributions.append({"speaker_id": who, "text": f"{{{{{who}}}}} said: {text[:80]}", "evidence_segment_ids": [sid]})
+            low = text.lower()
+            if "decided" in low or "agreed" in low:
+                decisions.append({"text": text[:120], "speaker_ids": [who], "evidence_segment_ids": [sid]})
+            due = re.search(r"\bby (\w+)", text)
+            if re.search(r"\bI will\b", text):
+                actions.append({"task": re.sub(r"^I will ", "", text)[:120], "owner_speaker_id": who, "owner_name": None,
+                                "owner_confidence": "high", "due_date_text": due.group(1) if due else None, "evidence_segment_ids": [sid]})
+            elif (named := re.match(r"^([A-Z][a-z]+) will (.*)$", text)):
+                actions.append({"task": named.group(2)[:120], "owner_speaker_id": None, "owner_name": named.group(1),
+                                "owner_confidence": "high", "due_date_text": due.group(1) if due else None, "evidence_segment_ids": [sid]})
+            elif re.match(r"^(Someone|Somebody) should\b", text):
+                actions.append({"task": text[:120], "owner_speaker_id": None, "owner_name": None, "owner_confidence": None,
+                                "due_date_text": None, "evidence_segment_ids": [sid]})
+        return json.dumps({"summary": summary, "speaker_contributions": contributions, "decisions": decisions, "action_items": actions})

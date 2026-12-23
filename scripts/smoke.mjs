@@ -5,9 +5,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { killSmokeProcesses } from "./smoke-cleanup.mjs";
 
 const require = createRequire(import.meta.url);
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+killSmokeProcesses();
 const built = spawnSync(npm, ["run", "build"], { stdio: "inherit", shell: true });
 if (built.status !== 0) process.exit(built.status ?? 1);
 
@@ -27,6 +29,7 @@ child.stdout.on("data", (d) => {
 const timer = setTimeout(() => child.kill(), 240_000);
 child.on("exit", () => {
   clearTimeout(timer);
+  killSmokeProcesses();
   console.log(passed ? "\nDesktop smoke test passed." : "\nDesktop smoke test FAILED.");
   process.exit(passed ? 0 : 1);
 });

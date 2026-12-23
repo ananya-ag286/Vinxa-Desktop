@@ -88,15 +88,26 @@ class Session(BaseModel):
     speaker_consent_version: str | None = None  # feature-specific consent notice the user accepted for it
 
 
+OwnerStatus = Literal["speaker", "named", "needs_confirmation", "unassigned"]
 class EvidenceStatement(BaseModel):
     text: str = Field(min_length=1, max_length=600)
     evidence_segment_ids: list[str] = Field(min_length=1, max_length=20)
-
-
+    # Speaker-aware notes (Phase 1.2 Step D): stable session speaker keys. `speakers` is the display text,
+    # filled in when the notes are read so renames show up without a new provider request.
+    speaker_keys: list[str] = Field(default_factory=list, max_length=8)
+    speakers: list[str] = Field(default_factory=list, max_length=8)
 class ActionItem(BaseModel):
     task: str = Field(min_length=1, max_length=400)
     owner: str | None = Field(default=None, max_length=80)
     due_date_text: str | None = Field(default=None, max_length=80)
+    evidence_segment_ids: list[str] = Field(min_length=1, max_length=20)
+    # None for notes written before speaker-aware notes existed or for sessions without speaker identification.
+    owner_status: OwnerStatus | None = None
+    owner_key: str | None = Field(default=None, max_length=20)
+class SpeakerContribution(BaseModel):
+    speaker_key: str = Field(max_length=20)
+    speaker: str = ""                      # display text, filled in when read
+    text: str = Field(min_length=1, max_length=600)
     evidence_segment_ids: list[str] = Field(min_length=1, max_length=20)
 
 
@@ -108,6 +119,10 @@ class Notes(BaseModel):
     summary: list[EvidenceStatement]
     decisions: list[EvidenceStatement]
     action_items: list[ActionItem]
+    speaker_aware: bool = False
+    speaker_contributions: list[SpeakerContribution] = Field(default_factory=list)
+    # Set when the speaker assignments changed after the notes were written; the notes may now be wrong.
+    review_reason: str | None = None
 
 
 class ApiErrorDetail(BaseModel):
@@ -145,6 +160,10 @@ class SpeakerSummary(BaseModel):
     editable: bool = True          # False for the Unknown Speaker / plain Remote buckets
 
 
+class RegenerateNotesRequest(Strict):
+    confirmed: bool
+class SuggestionAcceptRequest(Strict):
+    name: str | None = Field(default=None, max_length=60)
 class ModelDownloadRequest(Strict):
     confirmed: bool
     expected_bytes: int

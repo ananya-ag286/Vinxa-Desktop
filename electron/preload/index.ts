@@ -46,6 +46,10 @@ const bridge: VinxaBridge = {
   mergeSpeakers: (id, source, target) => call(IPC.mergeSpeakers, id, source, target),
   reassignSegment: (id, segmentId, key) => call(IPC.reassignSegment, id, segmentId, key),
   undoSpeakerEdit: (id) => call(IPC.undoSpeakerEdit, id),
+  listSpeakerSuggestions: (id) => call(IPC.listSpeakerSuggestions, id),
+  acceptSpeakerSuggestion: (id, segmentId, name) => call(IPC.acceptSpeakerSuggestion, id, segmentId, name),
+  dismissSpeakerSuggestion: (id, segmentId) => call(IPC.dismissSpeakerSuggestion, id, segmentId),
+  regenerateNotes: (id) => call(IPC.regenerateNotes, id),
   onPush: (listener) => {
     const handler = (_e: IpcRendererEvent, msg: MainPush) => listener(msg);
     ipcRenderer.on(IPC.push, handler);

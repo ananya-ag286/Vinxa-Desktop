@@ -6,7 +6,8 @@ import logging
 
 from ..events import EventHub
 from ..storage.repository import Repository
-from .generator import NotesError, NotesProvider, generate_notes
+from .generator import NotesError, NotesProvider, generate_notes, generate_speaker_notes
+from .speaker_notes import is_speaker_aware
 
 log = logging.getLogger("vinxa.notes")
 
@@ -87,7 +88,10 @@ class NotesService:
                                  notes_provider=self.provider.name)
         self._emit(session_id)
         try:
-            notes = await generate_notes(self.provider, segments)
+            if is_speaker_aware(segments, session.speaker_separation):
+                notes = await generate_speaker_notes(self.provider, segments)
+            else:
+                notes = await generate_notes(self.provider, segments)
         except NotesError as exc:
             log.warning("notes failed: %s", exc.code)
             self._complete_status(session_id, notes_status="failed", notes_error=exc.message)

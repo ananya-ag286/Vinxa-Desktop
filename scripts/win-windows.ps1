@@ -37,7 +37,7 @@ $z = [VxW]::ZOrder()
 $fg = [VxW]::GetForegroundWindow()
 $pidOut = 0; [void][VxW]::GetWindowThreadProcessId($fg, [ref]$pidOut)
 $fgProc = (Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName
-$result = [ordered]@{ launched_pid = $launchedPid; foreground = @{ title = [VxW]::Title($fg); process = $fgProc; rank = $z.IndexOf($fg) }; windows = @() }
+$result = [ordered]@{ launched_pid = $launchedPid; foreground = @{ title = [VxW]::Title($fg); process = $fgProc; rank = $z.IndexOf($fg); hwnd = "$([long]$fg)" }; windows = @() }
 foreach ($h in ($Hwnds -split "," | Where-Object { $_ })) {
   $ptr = [IntPtr][long]$h
   $ex = [VxW]::GetWindowLong($ptr, -20)

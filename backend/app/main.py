@@ -31,12 +31,13 @@ from .errors import ApiError, not_found
 from .events import EventHub
 from .models import (ConsentRequest, EmptyBody, ModelDownloadRequest, RenameRequest, RestartAudioRequest,
                      SegmentSpeakerRequest, SessionCommand, SettingsPatch, SpeakerMergeRequest, SpeakerRenameRequest,
-                     StartRequest)
+                     StartRequest, RegenerateNotesRequest, SuggestionAcceptRequest)
+from .speakers.introductions import suggest as suggest_names
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
 from .recording.orchestrator import NOTICE_VERSION, Orchestrator
 from .services.export import suggested_filename, to_markdown
-from .devmock import MockSttProvider
+from .devmock import MockNotesProvider, MockSttProvider
 from .speakers import ModelError, ModelManager, SpeakerService
 from .storage.repository import Repository, utc_now
 from .transcription.base import SttProvider
@@ -82,8 +83,9 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
     else:
         devices = WasapiDeviceProvider()
     if dev and config.replay_enabled and config.dev_mock_stt:
-        # Developer UI smoke runs: scripted placeholder phrases, no Gnani and no notes provider, so no credits.
-        return devices, MockSttProvider(), None
+        # Developer UI smoke runs: scripted phrases and rule-based notes, no Gnani and no Evon, so no credits.
+        script = json.loads(config.dev_mock_script.read_text(encoding="utf-8")) if config.dev_mock_script else None
+        return devices, MockSttProvider(script), MockNotesProvider()
     stt = GnaniProvider(config.gnani_api_key, config.gnani_model) if config.gnani_api_key else None
     notes = (OpenAICompatibleProvider(config.notes_base_url, config.notes_api_key, config.notes_model,
                                       config.notes_provider_name, config.notes_response_format,
@@ -291,7 +293,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     @app.get(f"{api}/sessions/{{session_id}}")
     async def session_detail(session_id: str):
         s = _session_or_404(session_id)
-        notes_obj = repo.get_notes(session_id)
+        notes_obj = repo.get_notes_view(session_id)
         return {"session": s.model_dump(), "notes": notes_obj.model_dump() if notes_obj else None}
 
     @app.get(f"{api}/sessions/{{session_id}}/segments")
@@ -329,11 +331,23 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         notes.enqueue(session_id)
         return {"session_id": session_id, "notes_status": "pending"}
 
+    @app.post(f"{api}/sessions/{{session_id}}/notes/regenerate", status_code=202)
+    async def regenerate_notes(session_id: str, body: RegenerateNotesRequest):
+        """Write the notes again. This sends the transcript text to the notes provider again, so it needs confirmation."""
+        s = _require_saved(session_id)
+        if not body.confirmed:
+            raise ApiError(400, "CONFIRMATION_REQUIRED", "Confirm that the transcript may be sent to the notes provider again.")
+        if session_id in notes.busy or s.notes_status in ("pending", "generating"):
+            raise ApiError(409, "NOTES_BUSY", "Notes are already being generated.")
+        if notes_provider is None:
+            raise ApiError(409, "NOTES_PROVIDER_NOT_CONFIGURED", "Notes provider is not configured.")
+        notes.enqueue(session_id)
+        return {"session_id": session_id, "notes_status": "pending"}
     @app.get(f"{api}/sessions/{{session_id}}/export")
     async def export(session_id: str, format: str = Query("markdown", pattern="^markdown$")):
         s = _require_saved(session_id)
         segs, _ = repo.list_segments(session_id)
-        body = to_markdown(s, repo.get_notes(session_id), segs)
+        body = to_markdown(s, repo.get_notes_view(session_id), segs)
         return PlainTextResponse(body, media_type="text/markdown; charset=utf-8",
                                  headers={"X-Suggested-Filename": suggested_filename(s).encode("ascii", "ignore").decode()})
 
@@ -397,6 +411,35 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             hub.emit("session.updated", session_id, {"session": s.model_dump()})
         return {**_speaker_payload(session_id), "summary": summary}
 
+    def _suggestions(session_id: str) -> list:
+        segs, _ = repo.list_segments(session_id)
+        return suggest_names(segs, repo.list_speakers(session_id), repo.dismissed_suggestions(session_id))
+    def _suggestion_payload(session_id: str) -> dict:
+        return {"items": [x.public() for x in _suggestions(session_id)]}
+    @app.get(f"{api}/sessions/{{session_id}}/speakers/suggestions")
+    async def speaker_suggestions(session_id: str):
+        _session_or_404(session_id)
+        return _suggestion_payload(session_id)
+    @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/accept")
+    async def accept_suggestion(session_id: str, segment_id: str, body: SuggestionAcceptRequest):
+        _require_saved(session_id)
+        item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
+        if item is None:
+            raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+        if item.status != "suggested":
+            raise ApiError(409, "SUGGESTION_CONFLICT", "Different names were heard for this speaker. Rename it yourself.")
+        chosen = (body.name or item.name).strip()
+        result = _after_speaker_edit(session_id, repo.rename_speaker(session_id, item.speaker_key, chosen))
+        return {**result, "suggestions": _suggestion_payload(session_id)["items"]}
+    @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/dismiss")
+    async def dismiss_suggestion(session_id: str, segment_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
+        _require_saved(session_id)
+        item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
+        if item is None:
+            raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+        for seg_id, key in item.candidates:
+            repo.dismiss_suggestion(session_id, seg_id, key)
+        return _suggestion_payload(session_id)
     @app.get(f"{api}/sessions/{{session_id}}/speakers")
     async def session_speakers(session_id: str):
         _session_or_404(session_id)

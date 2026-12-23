@@ -249,6 +249,8 @@ class WavReplayDeviceProvider:
                                   is_default=True, sample_rate=w.getframerate(), channels=w.getnchannels()))
         return out
 
+    def rewind(self) -> None:
+        self._positions.clear()
     def output_volume(self) -> dict | None:
         return None  # replay does not use the Windows output
 

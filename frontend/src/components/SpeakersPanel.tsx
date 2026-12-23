@@ -1,6 +1,6 @@
 import { Check, GitMerge, Pencil, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { Segment, SessionSpeaker, SpeakerList } from "../../../electron/shared/contract";
+import type { NameSuggestion, Segment, SessionSpeaker, SpeakerList } from "../../../electron/shared/contract";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { speakerColor } from "../lib/speakers";
 import { Badge, Banner, Button, Card, Dialog, IconButton, SectionTitle, Spinner, TextInput } from "./ui";
@@ -29,6 +29,9 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
   const [mergeSource, setMergeSource] = useState<SessionSpeaker | null>(null);
   const [mergeTarget, setMergeTarget] = useState("");
   const [target, setTarget] = useState("");
+  const [suggestions, setSuggestions] = useState<NameSuggestion[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [suggestedName, setSuggestedName] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -38,7 +41,14 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
       setError(errorMessage(e));
     }
   }, [sessionId]);
-  useEffect(() => { void load(); }, [load]);
+  const loadSuggestions = useCallback(async () => {
+    try {
+      setSuggestions((await call(bridge().listSpeakerSuggestions(sessionId))).items);
+    } catch {
+      setSuggestions([]); // suggestions are optional; the speaker list still works
+    }
+  }, [sessionId]);
+  useEffect(() => { void load(); void loadSuggestions(); }, [load, loadSuggestions]);
   useEffect(() => { if (reassign) setTarget(reassign.speaker_key ?? ""); }, [reassign]);
 
   const edit = async (what: string, fn: () => Promise<SpeakerList>): Promise<boolean> => {
@@ -47,6 +57,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
     try {
       setList(await fn());
       onChanged();
+      void loadSuggestions(); // assignments may have changed
       return true;
     } catch (e) {
       setError(errorMessage(e));
@@ -56,6 +67,25 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
     }
   };
 
+  const respond = async (what: string, fn: () => Promise<{ items: NameSuggestion[] } | (SpeakerList & { suggestions: NameSuggestion[] })>) => {
+    setBusy(what);
+    setError(null);
+    try {
+      const r = await fn();
+      if ("suggestions" in r) {
+        setList({ items: r.items, undo: r.undo, summary: r.summary });
+        setSuggestions(r.suggestions);
+        onChanged(); // names appear in the transcript and notes at once
+      } else {
+        setSuggestions(r.items as NameSuggestion[]);
+      }
+      setEditing(null);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
   const items = list?.items ?? [];
   const editable = items.filter((s) => s.editable);
   const submitRename = async (s: SessionSpeaker) => {
@@ -105,6 +135,45 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
           </li>
         ))}
       </ul>
+      {suggestions.length > 0 && (
+        <div className="mt-3 space-y-2 rounded-md border border-line bg-canvas p-3" aria-label="Name suggestions">
+          <p className="text-[12.5px] font-medium text-ink">Possible names, from introductions in the transcript</p>
+          {suggestions.map((s) => (
+            <div key={s.segment_id} className="space-y-1.5 border-t border-line pt-2 first:border-t-0 first:pt-0">
+              {s.status === "conflict" ? (
+                <p className="text-[12.5px] text-ink-2">
+                  Different names were heard for <strong className="font-semibold">{s.speaker}</strong> ({s.names.join(", ")}). No name is suggested; rename the speaker yourself if you know who it is.
+                </p>
+              ) : editing === s.segment_id ? (
+                <form className="flex items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); void respond("accept", () => call(bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, suggestedName.trim() || undefined))); }}>
+                  <TextInput autoFocus aria-label={`Name for ${s.speaker}`} value={suggestedName} maxLength={60} className="h-8"
+                    onChange={(e) => setSuggestedName(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setEditing(null)} />
+                  <Button size="sm" type="submit" variant="primary" busy={busy === "accept"}>Use name</Button>
+                  <Button size="sm" type="button" onClick={() => setEditing(null)}>Cancel</Button>
+                </form>
+              ) : (
+                <p className="text-[13px] text-ink"><strong className="font-semibold">{s.speaker}</strong> may be <strong className="font-semibold">{s.name}</strong></p>
+              )}
+              <blockquote className="border-l-2 border-line pl-2 text-[12px] text-muted">“{s.phrase.length > 140 ? `${s.phrase.slice(0, 140)}…` : s.phrase}” <span className="tnum">({mmss(s.start_ms)})</span></blockquote>
+              {editing !== s.segment_id && (
+                <div className="flex flex-wrap gap-1.5">
+                  {s.status === "suggested" && (
+                    <>
+                      <Button size="sm" variant="primary" icon={<Check size={12} />} disabled={!!busy} aria-label={`Accept ${s.name} for ${s.speaker}`}
+                        onClick={() => void respond("accept", () => call(bridge().acceptSpeakerSuggestion(sessionId, s.segment_id)))}>Accept</Button>
+                      <Button size="sm" icon={<Pencil size={12} />} disabled={!!busy} aria-label={`Edit the name suggested for ${s.speaker}`}
+                        onClick={() => { setEditing(s.segment_id); setSuggestedName(s.name); }}>Edit</Button>
+                    </>
+                  )}
+                  <Button size="sm" icon={<X size={12} />} disabled={!!busy} aria-label={`Dismiss the suggestion for ${s.speaker}`}
+                    onClick={() => void respond("dismiss", () => call(bridge().dismissSpeakerSuggestion(sessionId, s.segment_id)))}>Dismiss</Button>
+                </div>
+              )}
+            </div>
+          ))}
+          <p className="text-[11.5px] text-muted">Suggestions come only from what a speaker says about themselves. Nothing is renamed until you accept.</p>
+        </div>
+      )}
       <div className="mt-3 flex items-center gap-2">
         <Button size="sm" icon={<Undo2 size={12} />} disabled={!list?.undo.available || !!busy} busy={busy === "undo"}
           onClick={() => void edit("undo", () => call(bridge().undoSpeakerEdit(sessionId)))}>Undo last change</Button>

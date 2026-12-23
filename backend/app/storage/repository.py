@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..errors import ApiError
+from ..notes.render import render_notes, rewrite_key
 from ..models import Notes, Segment, Session, SessionSpeaker, SpeakerSummary
 
 SNIPPET_START = "\u0002"
@@ -110,6 +111,18 @@ MIGRATIONS: list[str] = [
         created_at TEXT NOT NULL
     );
     CREATE INDEX idx_speaker_edits_session ON speaker_edits(session_id, id);
+    """,
+    # v4 (Phase 1.2 Steps D/E): speaker-aware notes extras and dismissed name suggestions. Suggestions themselves are
+    # derived from the transcript when requested; only the user's "dismiss" decisions are stored (no voice data).
+    """
+    ALTER TABLE notes ADD COLUMN extra_json TEXT;
+    CREATE TABLE speaker_suggestion_dismissals (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        segment_id TEXT NOT NULL,
+        name_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, segment_id, name_key)
+    );
     """,
 ]
 
@@ -468,6 +481,10 @@ class Repository:
                 ("DELETE FROM session_speakers WHERE session_id = ? AND speaker_key = ?", (session_id, source)),
                 *self._log_statements(session_id, summary, snap),
             ])
+        # Notes keep pointing at the same person: references to the removed speaker move to the target. Because
+        # the assignments changed after the notes were written, they are flagged for review.
+        self.rewrite_notes_speaker(session_id, source, target)
+        self.mark_notes_review(session_id, "Speakers were merged after these notes were written. Check owners and attributions.")
         return summary
 
     def reassign_segment(self, session_id: str, segment_id: str, to_key: str) -> str:
@@ -513,6 +530,7 @@ class Repository:
                 if left == 0:
                     statements.append(("DELETE FROM session_speakers WHERE session_id = ? AND speaker_key = ?", (session_id, old)))
             self._tx([*statements, *self._log_statements(session_id, summary, snap)])
+        self.mark_notes_review(session_id, "A line was given to a different speaker after these notes were written. Check owners and attributions.")
         return summary
 
     def undo_speaker_edit(self, session_id: str) -> str:
@@ -535,6 +553,8 @@ class Repository:
                                    (s["speaker_key"], s["speaker"], s["speaker_change"], s["speaker_locked"], session_id, s["id"])))
             statements.append(("DELETE FROM speaker_edits WHERE id = ?", (edit["id"],)))
             self._tx(statements)
+        if not edit["summary"].startswith(("Renamed ", "Removed the name")):  # renames never change who said what
+            self.mark_notes_review(session_id, "A speaker change was undone after these notes were written. Check owners and attributions.")
         return edit["summary"]
 
     def prune_speakers(self, session_id: str) -> None:
@@ -562,37 +582,71 @@ class Repository:
     # ---- notes ----
     def save_notes(self, session_id: str, notes: Notes) -> None:
         dump = lambda items: json.dumps([i.model_dump() for i in items], ensure_ascii=False)  # noqa: E731
+        extra = json.dumps({"speaker_aware": notes.speaker_aware, "review_reason": notes.review_reason,
+                            "speaker_contributions": [c.model_dump() for c in notes.speaker_contributions]}, ensure_ascii=False)
         self._tx([(
             """INSERT INTO notes (session_id, schema_version, provider, model, generated_at, summary_json,
-                   decisions_json, action_items_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   decisions_json, action_items_json, extra_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(session_id) DO UPDATE SET schema_version = excluded.schema_version,
                    provider = excluded.provider, model = excluded.model, generated_at = excluded.generated_at,
                    summary_json = excluded.summary_json, decisions_json = excluded.decisions_json,
-                   action_items_json = excluded.action_items_json""",
+                   action_items_json = excluded.action_items_json, extra_json = excluded.extra_json""",
             (session_id, notes.schema_version, notes.provider, notes.model, notes.generated_at,
-             dump(notes.summary), dump(notes.decisions), dump(notes.action_items)),
+             dump(notes.summary), dump(notes.decisions), dump(notes.action_items), extra),
         )])
-
     def get_notes(self, session_id: str) -> Notes | None:
+        """The notes as stored (speaker tokens and keys, no display names). Use `get_notes_view` for display."""
         with self._lock:
             r = self._conn.execute("SELECT * FROM notes WHERE session_id = ?", (session_id,)).fetchone()
         if not r:
             return None
+        extra = json.loads(r["extra_json"]) if r["extra_json"] else {}
         return Notes(schema_version=r["schema_version"], provider=r["provider"], model=r["model"],
                      generated_at=r["generated_at"], summary=json.loads(r["summary_json"]),
-                     decisions=json.loads(r["decisions_json"]), action_items=json.loads(r["action_items_json"]))
-
-    # ---- search index ----
+                     decisions=json.loads(r["decisions_json"]), action_items=json.loads(r["action_items_json"]),
+                     speaker_aware=bool(extra.get("speaker_aware")), review_reason=extra.get("review_reason"),
+                     speaker_contributions=extra.get("speaker_contributions", []))
+    def speaker_labels(self, session_id: str) -> dict[str, str]:
+        """Current display text for every speaker key of a session (confirmed names win)."""
+        labels = {"you": "You", "unknown": "Unknown Speaker", "remote": "Remote"}
+        for sp in self.list_speakers(session_id):
+            labels[sp.speaker_key] = sp.display_name if (sp.name_confirmed and sp.display_name) else sp.label
+        return labels
+    def get_notes_view(self, session_id: str) -> Notes | None:
+        """Notes with speaker references filled in with the current names (what the UI, search and exports show)."""
+        notes = self.get_notes(session_id)
+        return render_notes(notes, self.speaker_labels(session_id)) if notes else None
+    def mark_notes_review(self, session_id: str, reason: str) -> bool:
+        """Flag speaker-aware notes whose speaker assignments changed. Returns True if notes were flagged."""
+        notes = self.get_notes(session_id)
+        if notes is None or not notes.speaker_aware:
+            return False
+        self.save_notes(session_id, notes.model_copy(update={"review_reason": reason}))
+        return True
+    def rewrite_notes_speaker(self, session_id: str, old: str, new: str) -> None:
+        notes = self.get_notes(session_id)
+        if notes is not None and notes.speaker_aware:
+            self.save_notes(session_id, rewrite_key(notes, old, new))
+    # ---- dismissed name suggestions ----
+    def dismissed_suggestions(self, session_id: str) -> set[tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT segment_id, name_key FROM speaker_suggestion_dismissals WHERE session_id = ?",
+                                      (session_id,)).fetchall()
+        return {(r["segment_id"], r["name_key"]) for r in rows}
+    def dismiss_suggestion(self, session_id: str, segment_id: str, name_key: str) -> None:
+        self._tx([("INSERT OR IGNORE INTO speaker_suggestion_dismissals (session_id, segment_id, name_key, created_at) VALUES (?, ?, ?, ?)",
+                   (session_id, segment_id, name_key, utc_now()))])    # ---- search index ----
     def rebuild_search(self, session_id: str) -> None:
         session = self.get_session(session_id)
         if session is None:
             return
         segments, _ = self.list_segments(session_id)
         transcript = "\n".join(f"{s.speaker}: {s.text}" for s in segments)
-        notes = self.get_notes(session_id)
+        notes = self.get_notes_view(session_id)
         notes_text = ""
         if notes:
             parts = [s.text for s in notes.summary] + [d.text for d in notes.decisions]
+            parts += [c.text for c in notes.speaker_contributions]
             parts += [" ".join(filter(None, [a.task, a.owner, a.due_date_text])) for a in notes.action_items]
             notes_text = "\n".join(parts)
         self._tx([
@@ -611,6 +665,7 @@ class Repository:
                 ("DELETE FROM session_search WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM notes WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM speaker_edits WHERE session_id = ?", (session_id,)),
+                ("DELETE FROM speaker_suggestion_dismissals WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM session_speakers WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM segments WHERE session_id = ?", (session_id,)),
                 ("DELETE FROM sessions WHERE id = ?", (session_id,)),

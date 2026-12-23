@@ -127,6 +127,18 @@ export interface Session {
 export interface EvidenceStatement {
   text: string;
   evidence_segment_ids: string[];
+  /** Speaker-aware notes: stable speaker keys and their current display names. */
+  speaker_keys?: string[];
+  speakers?: string[];
+}
+/** `speaker` = a speaker who clearly took it; `named` = a name said in the transcript (not matched to a voice);
+ * `needs_confirmation` = ownership is uncertain (`owner` is then only a possible owner); `unassigned` = nobody. */
+export type OwnerStatus = "speaker" | "named" | "needs_confirmation" | "unassigned";
+export interface SpeakerContribution {
+  speaker_key: string;
+  speaker: string;
+  text: string;
+  evidence_segment_ids: string[];
 }
 
 export interface ActionItem {
@@ -134,6 +146,8 @@ export interface ActionItem {
   owner: string | null;
   due_date_text: string | null;
   evidence_segment_ids: string[];
+  owner_status?: OwnerStatus | null;
+  owner_key?: string | null;
 }
 
 export interface Notes {
@@ -144,6 +158,10 @@ export interface Notes {
   summary: EvidenceStatement[];
   decisions: EvidenceStatement[];
   action_items: ActionItem[];
+  speaker_aware?: boolean;
+  speaker_contributions?: SpeakerContribution[];
+  /** Set when speaker assignments changed after the notes were written. */
+  review_reason?: string | null;
 }
 
 export interface ApiErrorDetail {
@@ -221,6 +239,17 @@ export interface SessionSpeaker {
   segment_count: number;
   speech_ms: number;
   editable: boolean;
+}
+/** A name suggested from an explicit self-introduction. Never applied without the user's confirmation. */
+export interface NameSuggestion {
+  segment_id: string;
+  speaker_key: string;
+  speaker: string;
+  name: string;
+  phrase: string;
+  start_ms: number;
+  status: "suggested" | "conflict";
+  names: string[];
 }
 export interface SpeakerList {
   items: SessionSpeaker[];
@@ -363,6 +392,11 @@ export interface VinxaBridge {
   mergeSpeakers(id: string, source: string, target: string): Promise<IpcResult<SpeakerList>>;
   reassignSegment(id: string, segmentId: string, speakerKey: string): Promise<IpcResult<SpeakerList>>;
   undoSpeakerEdit(id: string): Promise<IpcResult<SpeakerList>>;
+  listSpeakerSuggestions(id: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
+  acceptSpeakerSuggestion(id: string, segmentId: string, name?: string): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
+  dismissSpeakerSuggestion(id: string, segmentId: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
+  /** Write the notes again. Sends the transcript text to the notes provider again; the caller must have asked the user first. */
+  regenerateNotes(id: string): Promise<IpcResult<{ session_id: string }>>;
   onPush(listener: (msg: MainPush) => void): () => void;
 }
 
@@ -407,6 +441,10 @@ export const IPC = {
   mergeSpeakers: "vinxa:merge-speakers",
   reassignSegment: "vinxa:reassign-segment",
   undoSpeakerEdit: "vinxa:undo-speaker-edit",
+  listSpeakerSuggestions: "vinxa:list-speaker-suggestions",
+  acceptSpeakerSuggestion: "vinxa:accept-speaker-suggestion",
+  dismissSpeakerSuggestion: "vinxa:dismiss-speaker-suggestion",
+  regenerateNotes: "vinxa:regenerate-notes",
   resetOverlayPosition: "vinxa:reset-overlay-position",
   openDataFolder: "vinxa:open-data-folder",
   push: "vinxa:push",

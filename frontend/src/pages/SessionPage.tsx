@@ -1,8 +1,9 @@
 import { ArrowLeft, Check, CheckSquare, Download, FileText, Lightbulb, ListChecks, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { LANGUAGE_LABELS, type Language, type Notes, type Segment, type Session } from "../../../electron/shared/contract";
+import { LANGUAGE_LABELS, type ActionItem, type Language, type Notes, type Segment, type Session } from "../../../electron/shared/contract";
 import { NotesStatusBadge, SessionStatusBadge } from "../components/status";
 import { SpeakersPanel } from "../components/SpeakersPanel";
+import { speakerColor } from "../lib/speakers";
 import { TranscriptLine } from "../components/Transcript";
 import { Badge, Banner, Button, Card, Dialog, EmptyState, IconButton, SectionTitle, Spinner, TextInput } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
@@ -117,7 +118,9 @@ export function SessionPage({ id, back }: { id: string; back: () => void }) {
             <SpeakersPanel sessionId={id} onChanged={() => void load()} reassign={reassign} onCloseReassign={() => setReassign(null)} />
           )}
           <NotesPanel session={session} notes={notes} jumpTo={jumpTo} busy={busy === "retry"}
-            retry={() => act("retry", async () => { await call(bridge().retryNotes(id)); await load(); })} />
+            retry={() => act("retry", async () => { await call(bridge().retryNotes(id)); await load(); })}
+            regenerate={() => act("regenerate", async () => { await call(bridge().regenerateNotes(id)); await load(); })}
+            regenerating={busy === "regenerate"} />
         </div>
         <Card className="flex max-h-[calc(100vh-200px)] flex-col">
           <div className="flex items-center justify-between border-b border-line px-5 py-3">
@@ -196,9 +199,20 @@ function Evidence({ ids, jumpTo }: { ids: string[]; jumpTo: (id: string) => void
   );
 }
 
-function NotesPanel({ session, notes, jumpTo, retry, busy }: {
+function OwnerBadge({ a }: { a: ActionItem }) {
+  // Uncertain ownership is never shown as fact (the words carry the meaning; colour is only a hint).
+  if (a.owner_status === "needs_confirmation") {
+    return <><Badge tone="warn">Needs confirmation</Badge>{a.owner && <span className="text-[12px] text-muted">possibly {a.owner}</span>}</>;
+  }
+  if (a.owner_status === "named") return <><Badge tone="accent">{a.owner}</Badge><span className="text-[12px] text-muted">named in the conversation</span></>;
+  if (a.owner && a.owner_status !== "unassigned") return <Badge tone="accent">{a.owner}</Badge>;
+  return <Badge>Unassigned</Badge>;
+}
+function NotesPanel({ session, notes, jumpTo, retry, busy, regenerate, regenerating }: {
   session: Session; notes: Notes | null; jumpTo: (id: string) => void; retry: () => void; busy: boolean;
+  regenerate: () => void; regenerating: boolean;
 }) {
+  const [confirmRegen, setConfirmRegen] = useState(false);
   const status = session.notes_status;
   if (status === "pending" || status === "generating") {
     return (
@@ -228,6 +242,18 @@ function NotesPanel({ session, notes, jumpTo, retry, busy }: {
   }
   return (
     <>
+      {notes.review_reason && (
+        <Banner tone="warn" title="These notes may be out of date." action={
+          <Button size="sm" icon={<RotateCcw size={13} />} busy={regenerating} onClick={() => setConfirmRegen(true)}>Regenerate notes</Button>}>
+          {notes.review_reason} Owners and speaker names shown below follow the current speakers, but who said what may have changed.
+        </Banner>
+      )}
+      <Dialog open={confirmRegen} onClose={() => setConfirmRegen(false)} title="Regenerate the notes?"
+        description={`The transcript text will be sent to ${session.notes_provider ?? "the notes provider"} again, which uses API credits. The current notes stay until the new ones are ready.`}
+        footer={<>
+          <Button onClick={() => setConfirmRegen(false)} data-autofocus>Cancel</Button>
+          <Button variant="primary" onClick={() => { setConfirmRegen(false); regenerate(); }}>Send and regenerate</Button>
+        </>} />
       <Card className="p-5">
         <SectionTitle aside={<span className="text-[11.5px] text-faint">{notes.provider}</span>}>Summary</SectionTitle>
         {notes.summary.length ? (
@@ -241,6 +267,21 @@ function NotesPanel({ session, notes, jumpTo, retry, busy }: {
           </ul>
         ) : <p className="text-[13px] text-muted">No summary.</p>}
       </Card>
+      {!!notes.speaker_contributions?.length && (
+        <Card className="p-5">
+          <SectionTitle aside={<Badge tone="warn">Experimental</Badge>}>By speaker</SectionTitle>
+          <ul className="space-y-2.5">
+            {notes.speaker_contributions.map((c, i) => (
+              <li key={i} className="text-[14px] leading-[1.55] text-ink">
+                <span className="mr-2 inline-flex items-center gap-1.5 text-[12.5px] font-semibold" style={{ color: speakerColor(c.speaker_key, "light") }}>
+                  <span aria-hidden className="h-2 w-2 rounded-full border border-line" style={{ background: speakerColor(c.speaker_key, "light") ?? "var(--color-faint)" }} />{c.speaker}
+                </span>
+                <span className="selectable">{c.text}<Evidence ids={c.evidence_segment_ids} jumpTo={jumpTo} /></span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
       <Card className="p-5">
         <SectionTitle>Decisions</SectionTitle>
         {notes.decisions.length ? (
@@ -248,7 +289,7 @@ function NotesPanel({ session, notes, jumpTo, retry, busy }: {
             {notes.decisions.map((d, i) => (
               <li key={i} className="flex gap-2.5 text-[14px] leading-[1.55]">
                 <Lightbulb size={15} className="mt-[3px] shrink-0 text-accent" aria-hidden />
-                <span className="selectable">{d.text}<Evidence ids={d.evidence_segment_ids} jumpTo={jumpTo} /></span>
+                <span className="selectable">{d.text}{!!d.speakers?.length && <span className="ml-1.5 text-[12px] text-muted">({d.speakers.join(", ")})</span>}<Evidence ids={d.evidence_segment_ids} jumpTo={jumpTo} /></span>
               </li>
             ))}
           </ul>
@@ -264,7 +305,7 @@ function NotesPanel({ session, notes, jumpTo, retry, busy }: {
                 <div className="min-w-0 flex-1">
                   <p className="selectable text-[14px] leading-[1.5] text-ink">{a.task}<Evidence ids={a.evidence_segment_ids} jumpTo={jumpTo} /></p>
                   <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                    {a.owner ? <Badge tone="accent">{a.owner}</Badge> : <Badge>Unassigned</Badge>}
+                    <OwnerBadge a={a} />
                     {a.due_date_text && <Badge tone="neutral">Due {a.due_date_text}</Badge>}
                   </div>
                 </div>

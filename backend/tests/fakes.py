@@ -209,10 +209,12 @@ class FakeNotesProvider:
         self.responder = responder  # optional callable(user_prompt) -> raw JSON string
         self.error = error
         self.calls: list[tuple[str, str]] = []
+        self.speaker_flags: list[bool] = []
         self.gate: threading.Event | None = None
 
-    async def complete(self, system: str, user: str) -> str:
+    async def complete(self, system: str, user: str, *, speakers: bool = False) -> str:
         self.calls.append((system, user))
+        self.speaker_flags.append(speakers)
         if self.gate is not None:
             while not self.gate.is_set():
                 await asyncio.sleep(0.01)
