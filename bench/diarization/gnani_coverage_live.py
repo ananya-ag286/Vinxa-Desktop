@@ -41,6 +41,8 @@ VARIANTS = {
     "D_en_fixed": {"clip": "ami_TS3003a_1335_1438.prodgain", "headers": {}, "language": "en"},
     "E_noise_best": {"clip": "noise_only_30s", "headers": "BEST"},
     "F_hindi_best": {"clip": "hi_cv_3spk", "headers": "BEST"},
+    # Correction: E/F above were sent without the production gain. E2 repeats the noise check with it.
+    "E2_noise_prodgain_best": {"clip": "noise_only_30s.prodgain", "headers": "BEST"},
 }
 
 
