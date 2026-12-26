@@ -64,6 +64,7 @@ export function startRequest(v: unknown): StartRequest {
   return {
     mic_device_id: deviceId(o.mic_device_id), system_device_id: deviceId(o.system_device_id), language: language(o.language), title,
     speaker_separation: o.speaker_separation === true,
+    mode: o.mode === "offline" ? "offline" : "online",
   };
 }
 

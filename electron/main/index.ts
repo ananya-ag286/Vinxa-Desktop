@@ -508,6 +508,19 @@ function registerIpc() {
     if (consentOpen && consentWin && !consentWin.isDestroyed()) placeConsentWindow(consentWin, consentTall);
     return null;
   });
+  handle(IPC.getOfflineInfo, () => backend.request("GET", "/offline"));
+  handle(IPC.downloadOfflineModel, (bytes) =>
+    backend.request("POST", "/offline/model/download", { confirmed: true, expected_bytes: v.modelBytes(bytes) }));
+  handle(IPC.cancelOfflineModelDownload, () => backend.request("POST", "/offline/model/cancel", {}));
+  handle(IPC.removeOfflineModel, () => backend.request("DELETE", "/offline/model"));
+  handle(IPC.importOfflineModel, async () => {
+    // The folder is chosen here, in the main process, never by the renderer; the backend re-verifies every file.
+    const parent = BrowserWindow.getFocusedWindow() ?? mainWin ?? undefined;
+    const opts = { title: "Choose the folder that contains the offline model files", properties: ["openDirectory" as const] };
+    const r = parent ? await dialog.showOpenDialog(parent, opts) : await dialog.showOpenDialog(opts);
+    if (r.canceled || !r.filePaths[0]) return null;
+    return backend.request("POST", "/offline/model/import", { path: r.filePaths[0] });
+  });
   handle(IPC.getSpeakerInfo, () => backend.request("GET", "/speakers"));
   handle(IPC.downloadSpeakerModel, (bytes) =>
     backend.request("POST", "/speakers/model/download", { confirmed: true, expected_bytes: v.modelBytes(bytes) }));
@@ -540,13 +553,13 @@ function registerIpc() {
     // The renderer calls this only from a consent dialog after explicit confirmation. A fresh,
     // single-use receipt bound to the selected devices is created immediately before start.
     const receipt = await backend.request<{ receipt_id: string }>("POST", "/consent", {
-      accepted: true, notice_version: "1", mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
+      accepted: true, notice_version: "1", mode: req.mode ?? "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       ...(req.speaker_separation ? { speaker_separation: true, speaker_notice_version: SPEAKER_NOTICE_VERSION } : {}),
     });
     captionsWanted = true;
     const tStart = performance.now();
     const res = await backend.request<{ session_id: string; state: RecordingState }>("POST", "/recording/start", {
-      receipt_id: receipt.receipt_id, mode: "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
+      receipt_id: receipt.receipt_id, mode: req.mode ?? "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       language: req.language, ...(req.title ? { title: req.title } : {}),
     });
     record(latency.start_ms, performance.now() - tStart);
@@ -576,7 +589,7 @@ function registerIpc() {
       // Switching changes what is captured, so the renderer must have shown the consent dialog again.
       if (!req.consented || !mic || !sys) throw new v.InvalidInput("Confirm consent for the new devices first.");
       const r = await backend.request<{ receipt_id: string }>("POST", "/consent", {
-        accepted: true, notice_version: "1", mode: "online", mic_device_id: mic, system_device_id: sys,
+        accepted: true, notice_version: "1", mode: snapshot?.active_session?.mode ?? "online", mic_device_id: mic, system_device_id: sys,
       });
       receipt_id = r.receipt_id;
     }

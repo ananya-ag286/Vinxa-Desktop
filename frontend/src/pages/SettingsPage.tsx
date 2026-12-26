@@ -1,6 +1,7 @@
 import { FolderOpen, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type OverlayPrefs, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { OfflineSettingsCard } from "../components/OfflineSettingsCard";
 import { SpeakerSettingsCard } from "../components/SpeakerSettingsCard";
 import { Badge, Banner, Button, Card, Kbd, SectionTitle, Select, Spinner } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
@@ -95,7 +96,6 @@ export function SettingsPage() {
                 <span>{readiness.notes_provider ?? "—"}</span>
               </div>
             </Row>
-            <Row label="Offline transcription"><Badge>Not available in this version</Badge></Row>
             <Row label="API keys" hint="Stored in .env on this PC">
               Keys are read only by the local background service and never shown here. Edit <Kbd>.env</Kbd> in the Vinxa folder and restart.
             </Row>
@@ -103,6 +103,7 @@ export function SettingsPage() {
         )}
       </Card>
 
+      <OfflineSettingsCard />
       <LanguageCard />
       <SpeakerSettingsCard />
 

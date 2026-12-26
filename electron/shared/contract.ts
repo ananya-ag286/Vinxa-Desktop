@@ -251,6 +251,18 @@ export interface NameSuggestion {
   status: "suggested" | "conflict";
   names: string[];
 }
+/** Offline transcription (Phase 2): optional component and local model pack. */
+export interface OfflineInfo {
+  supported: boolean;
+  dependency_installed: boolean;
+  model: SpeakerModelStatus | null;
+  available: boolean;
+  unavailable_code: string | null;
+  unavailable_reason: string | null;
+  languages: string[];
+  provider: string | null;
+  notes: string;
+}
 export interface SpeakerList {
   items: SessionSpeaker[];
   undo: { available: boolean; summary: string | null };
@@ -316,6 +328,8 @@ export interface OverlayPrefs {
 }
 
 export interface StartRequest {
+  /** Transcription mode for this recording, chosen explicitly (default online). Offline never uses the network. */
+  mode?: Mode;
   mic_device_id: string;
   system_device_id: string;
   language: Language;
@@ -392,6 +406,13 @@ export interface VinxaBridge {
   mergeSpeakers(id: string, source: string, target: string): Promise<IpcResult<SpeakerList>>;
   reassignSegment(id: string, segmentId: string, speakerKey: string): Promise<IpcResult<SpeakerList>>;
   undoSpeakerEdit(id: string): Promise<IpcResult<SpeakerList>>;
+  getOfflineInfo(): Promise<IpcResult<OfflineInfo>>;
+  /** `expectedBytes` must equal the size the user was shown and confirmed. */
+  downloadOfflineModel(expectedBytes: number): Promise<IpcResult<OfflineInfo>>;
+  cancelOfflineModelDownload(): Promise<IpcResult<OfflineInfo>>;
+  /** Opens a folder picker (main process) and imports a verified model pack from it. Resolves with null if cancelled. */
+  importOfflineModel(): Promise<IpcResult<OfflineInfo | null>>;
+  removeOfflineModel(): Promise<IpcResult<OfflineInfo>>;
   listSpeakerSuggestions(id: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
   acceptSpeakerSuggestion(id: string, segmentId: string, name?: string): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
   dismissSpeakerSuggestion(id: string, segmentId: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
@@ -441,6 +462,11 @@ export const IPC = {
   mergeSpeakers: "vinxa:merge-speakers",
   reassignSegment: "vinxa:reassign-segment",
   undoSpeakerEdit: "vinxa:undo-speaker-edit",
+  getOfflineInfo: "vinxa:get-offline-info",
+  downloadOfflineModel: "vinxa:download-offline-model",
+  cancelOfflineModelDownload: "vinxa:cancel-offline-model",
+  importOfflineModel: "vinxa:import-offline-model",
+  removeOfflineModel: "vinxa:remove-offline-model",
   listSpeakerSuggestions: "vinxa:list-speaker-suggestions",
   acceptSpeakerSuggestion: "vinxa:accept-speaker-suggestion",
   dismissSpeakerSuggestion: "vinxa:dismiss-speaker-suggestion",

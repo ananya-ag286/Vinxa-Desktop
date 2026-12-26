@@ -1,9 +1,10 @@
 import { Activity, Captions, CircleStop, FileText, Mic, Pause, Play, RotateCcw, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  LANGUAGE_LABELS, type Language, type Readiness, type SessionListItem, type Settings,
+  LANGUAGE_LABELS, type Language, type Mode, type Readiness, type SessionListItem, type Settings,
 } from "../../../electron/shared/contract";
 import { ConsentDialog } from "../components/ConsentDialog";
+import { ModeSelect } from "../components/ModeSelect";
 import { DevicePicker } from "../components/DevicePicker";
 import { LevelMeter, NotesStatusBadge, RecordingIndicator } from "../components/status";
 import { TranscriptLine } from "../components/Transcript";
@@ -23,6 +24,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
   const [mic, setMic] = useState("");
   const [system, setSystem] = useState("");
   const [language, setLanguage] = useState<Language>("auto");
+  const [mode, setMode] = useState<Mode>("online");
   const [title, setTitle] = useState("");
   const [consentOpen, setConsentOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -40,6 +42,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
       setSettings(s);
       setReadiness(r);
       setLanguage(s.language ?? "auto");
+      setMode(s.default_mode === "offline" && r.offline_ready ? "offline" : "online");
     } catch (e) {
       setLoadError(errorMessage(e));
     }
@@ -80,14 +83,14 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
   const list = devices.list?.devices ?? [];
   const micDevice = list.find((d) => d.id === mic);
   const sysDevice = list.find((d) => d.id === system);
-  const canStart = !!readiness?.online_ready && !!micDevice && !!sysDevice && live.state === "idle";
+  const canStart = !!(mode === "offline" ? readiness?.offline_ready : readiness?.online_ready) && !!micDevice && !!sysDevice && live.state === "idle";
 
   const confirmStart = async (speakerSeparation: boolean) => {
     setStarting(true);
     setStartError(null);
     try {
       await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system }));
-      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language, title: title.trim() || undefined,
+      await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language: mode === "offline" ? "en" : language, title: title.trim() || undefined, ...(mode === "offline" ? { mode: "offline" as const } : {}),
         ...(speakerSeparation ? { speaker_separation: true } : {}) }));
       setConsentOpen(false);
       setTitle("");
@@ -175,13 +178,12 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
                 <Field label="Language">
                   <div className="flex h-8 items-center rounded-md border border-line bg-sunken px-2.5 text-[13px] text-ink-2"
                     title="Change in Settings → Advanced">
-                    {language === "auto" ? "Auto-detect · English, Hindi, Hinglish" : `${LANGUAGE_LABELS[language]} (set in Settings)`}
+                    {mode === "offline" ? "English only (offline)" : language === "auto" ? "Auto-detect · English, Hindi, Hinglish" : `${LANGUAGE_LABELS[language]} (set in Settings)`}
                   </div>
                 </Field>
                 <Field label="Mode">
-                  <div className="flex h-8 items-center gap-2 rounded-md border border-line bg-sunken px-2.5 text-[13px] text-ink-2">
-                    Online · {readiness.stt_provider ?? "not configured"}
-                  </div>
+                  <ModeSelect compact mode={mode} offlineReady={readiness.offline_ready} onlineName={readiness.stt_provider} disabled={live.state !== "idle"}
+                    onChange={(m) => { setMode(m); void call(bridge().updateSettings({ default_mode: m })).catch(() => undefined); }} />
                 </Field>
               </div>
             </div>
@@ -251,6 +253,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
           systemName: sysDevice?.name ?? "No output selected",
           language,
           sttProvider: readiness?.stt_provider ?? "the speech provider",
+          mode,
           notesProvider: readiness?.notes_provider ?? null,
           speakerOffered: settings?.speaker_separation === true,
         }}

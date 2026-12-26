@@ -1,6 +1,6 @@
 import { Mic, Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { LANGUAGE_LABELS, type Language } from "../../../electron/shared/contract";
+import { LANGUAGE_LABELS, type Language, type Mode } from "../../../electron/shared/contract";
 import { SpeakerConsentOption } from "./SpeakerConsentOption";
 import { Button, Dialog } from "./ui";
 
@@ -12,6 +12,8 @@ export interface ConsentDetails {
   notesProvider: string | null;
   /** The experimental speaker option is enabled in Settings and may be offered. */
   speakerOffered?: boolean;
+  /** Offline: local transcription, no audio or text leaves this PC. */
+  mode?: Mode;
 }
 
 /** Recording consent. Cancel has initial focus; Start stays disabled until the checkbox is ticked. */
@@ -54,8 +56,12 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
         </div>
         <ul className="list-disc space-y-1 pl-5">
           <li>Vinxa captures your microphone and <strong className="font-semibold text-ink">all sound played on this output</strong>, including notifications and other apps.</li>
-          <li>Live audio is sent to <strong className="font-semibold text-ink">{details.sttProvider}</strong> for {LANGUAGE_LABELS[details.language]} transcription.</li>
-          {details.notesProvider ? (
+          {details.mode === "offline" ? (
+            <li><strong className="font-semibold text-ink">Offline mode:</strong> speech is transcribed on this PC by a downloaded model. No audio or text is sent to any service and no internet is used while recording. English only. Notes are basic and made on this PC. Saved on this PC.</li>
+          ) : (
+            <li>Live audio is sent to <strong className="font-semibold text-ink">{details.sttProvider}</strong> for {LANGUAGE_LABELS[details.language]} transcription.</li>
+          )}
+          {details.mode === "offline" ? null : details.notesProvider ? (
             <li>When you stop, the transcript text is sent to <strong className="font-semibold text-ink">{details.notesProvider}</strong> to write notes.</li>
           ) : (
             <li>Meeting notes are not configured, so the transcript stays on this PC.</li>
