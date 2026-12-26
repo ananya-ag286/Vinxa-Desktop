@@ -45,3 +45,7 @@ bench/results/
 Thumbs.db
 .vscode/
 .idea/
+
+# Phase 2 ASR benchmark: logs and generated reports (scripts and the pinned requirements are tracked)
+bench/asr/*.log
+bench/asr/report_*.md
