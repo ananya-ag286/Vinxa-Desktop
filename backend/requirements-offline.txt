@@ -1,0 +1,6 @@
+﻿# OPTIONAL: offline transcription (Phase 2). Not needed for online recording. Verified on Windows 11 x64, CPython 3.14.0 (2026-12-24).
+# faster-whisper (MIT) + CTranslate2 (MIT) + PyAV (BSD-3, bundles FFmpeg). Voice activity detection uses sherpa-onnx (requirements-speakers.txt).
+-r requirements-speakers.txt
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+av==19.1.0

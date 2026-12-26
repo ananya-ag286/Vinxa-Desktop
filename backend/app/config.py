@@ -64,6 +64,10 @@ class Config:
         return self.data_dir / "models" / "speakers"
 
     @property
+    def offline_models_dir(self) -> Path:
+        """Where the offline transcription pack (Whisper base + Silero VAD) is stored, inside the app data folder."""
+        return self.data_dir / "models" / "offline"
+    @property
     def online_ready(self) -> bool:
         return bool(self.gnani_api_key)
 

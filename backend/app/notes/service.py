@@ -13,7 +13,8 @@ log = logging.getLogger("vinxa.notes")
 
 
 class NotesService:
-    def __init__(self, repo: Repository, hub: EventHub, provider: NotesProvider | None) -> None:
+    def __init__(self, repo: Repository, hub: EventHub, provider: NotesProvider | None, offline_builder=None) -> None:
+        self.offline_builder = offline_builder   # sync (segments) -> Notes; used for offline sessions so their text never leaves the PC
         self.repo = repo
         self.hub = hub
         self.provider = provider
@@ -79,6 +80,19 @@ class NotesService:
         segments, _ = self.repo.list_segments(session_id)
         if not segments:
             self._complete_status(session_id, notes_status="unavailable", notes_error="No speech was transcribed.")
+            return
+        if session.mode == "offline":
+            # An offline session never reaches the online notes provider, whatever its configuration.
+            try:
+                notes = await asyncio.to_thread(self.offline_builder, segments)
+            except Exception:  # noqa: BLE001
+                log.exception("offline notes failed")
+                self._complete_status(session_id, notes_status="failed", notes_error="Offline notes could not be created. The transcript is safe.")
+                return
+            self.repo.update_session(session_id, notes_provider=notes.provider)
+            self.repo.save_notes(session_id, notes)
+            self._complete_status(session_id, notes_status="ready", notes_error=None)
+            self.repo.rebuild_search(session_id)
             return
         if self.provider is None:
             self._complete_status(session_id, notes_status="unavailable",

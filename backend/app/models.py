@@ -160,6 +160,8 @@ class SpeakerSummary(BaseModel):
     editable: bool = True          # False for the Unknown Speaker / plain Remote buckets
 
 
+class OfflineImportRequest(Strict):
+    path: str = Field(min_length=1, max_length=1000)
 class RegenerateNotesRequest(Strict):
     confirmed: bool
 class SuggestionAcceptRequest(Strict):
@@ -216,7 +218,7 @@ class SettingsPatch(Strict):
     system_device_id: str | None = Field(default=None, max_length=300)
     language: Language | None = None
     language_manual: bool | None = None  # True only when chosen in Settings > Advanced
-    default_mode: Literal["online"] | None = None
+    default_mode: Literal["online", "offline"] | None = None
     # Experimental speaker separation; accepted only in builds started with VINXA_EXPERIMENTAL_SPEAKERS=1
     # (not exposed to the renderer until the consent UI exists, Phase 1.2 Step C).
     speaker_separation: bool | None = None

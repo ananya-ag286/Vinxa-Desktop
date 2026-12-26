@@ -31,7 +31,7 @@ from .errors import ApiError, not_found
 from .events import EventHub
 from .models import (ConsentRequest, EmptyBody, ModelDownloadRequest, RenameRequest, RestartAudioRequest,
                      SegmentSpeakerRequest, SessionCommand, SettingsPatch, SpeakerMergeRequest, SpeakerRenameRequest,
-                     StartRequest, RegenerateNotesRequest, SuggestionAcceptRequest)
+                     StartRequest, OfflineImportRequest, RegenerateNotesRequest, SuggestionAcceptRequest)
 from .speakers.introductions import suggest as suggest_names
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
@@ -40,7 +40,10 @@ from .services.export import suggested_filename, to_markdown
 from .devmock import MockNotesProvider, MockSttProvider
 from .speakers import ModelError, ModelManager, SpeakerService
 from .storage.repository import Repository, utc_now
+from .notes.offline import build_offline_notes
 from .transcription.base import SttProvider
+from .transcription.local_whisper import LocalWhisperProvider
+from .transcription.offline_models import OfflineModels
 from .transcription.gnani import LANGUAGES, GnaniProvider
 
 log = logging.getLogger("vinxa")
@@ -96,11 +99,22 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
 
 def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | None,
                notes_provider: NotesProvider | None, token: str,
-               allowed_hosts: set[str] | None = None, speakers: SpeakerService | None = None) -> FastAPI:
+               allowed_hosts: set[str] | None = None, speakers: SpeakerService | None = None,
+               offline_stt: LocalWhisperProvider | None = None) -> FastAPI:
     hub = EventHub()
-    notes = NotesService(repo, hub, notes_provider)
+    notes = NotesService(repo, hub, notes_provider, offline_builder=build_offline_notes)
     orch = Orchestrator(repo, hub, devices, stt, on_session_saved=notes.enqueue,
-                        notes_provider_name=notes_provider.name if notes_provider else None, speakers=speakers)
+                        notes_provider_name=notes_provider.name if notes_provider else None, speakers=speakers,
+                        offline_stt=offline_stt)
+    offline_models = offline_stt.models if offline_stt is not None else None
+    if offline_models is not None:  # the offline model can never be removed while an offline recording uses it
+        offline_models.bind(in_use=lambda: offline_stt.in_use() or bool(orch.active and orch.active.provider is offline_stt))
+    def offline_status() -> dict:
+        problem = offline_stt.unavailable() if offline_stt else ("OFFLINE_UNAVAILABLE", "Offline mode is not available in this build.")
+        return {"supported": offline_stt is not None, "dependency_installed": bool(offline_stt and offline_stt.dependency_installed()),
+                "model": offline_models.status() if offline_models is not None else None, "available": problem is None,
+                "unavailable_code": problem[0] if problem else None, "unavailable_reason": problem[1] if problem else None,
+                "languages": ["en"], "provider": offline_stt.name if offline_stt else None, "notes": "Basic offline notes (rules, not AI)"}
     manager = speakers.manager if speakers else None
     if manager is not None:  # the model can never be removed while a recording is using it
         manager.bind(in_use=orch.speakers_in_use, on_removed=speakers.reset_engine)
@@ -188,7 +202,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             issues.append({"code": "NOTES_PROVIDER_NOT_CONFIGURED",
                            "message": "Meeting notes are not configured. Add NOTES_API_KEY and NOTES_MODEL to .env."})
         caps = stt.capabilities if stt else None
-        return {"online_ready": stt is not None, "offline_ready": False, "notes_ready": notes_provider is not None,
+        return {"online_ready": stt is not None, "offline_ready": bool(offline_stt and offline_stt.available), "notes_ready": notes_provider is not None,
                 "stt_provider": stt.name if stt else None, "stt_model": stt.model if stt else None,
                 "languages": list(LANGUAGES),
                 "capabilities": {"interim_results": bool(caps and caps.interim_results),
@@ -360,6 +374,35 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         hub.emit("session.deleted", session_id, {"id": session_id})
         return Response(status_code=204)
 
+    # ---- offline transcription (Phase 2): model pack management ----
+    def _need_offline():
+        if offline_models is None:
+            raise ApiError(404, "OFFLINE_UNAVAILABLE", "Offline mode is not available in this build.")
+        return offline_models
+    @app.get(f"{api}/offline")
+    async def offline_info():
+        return await asyncio.to_thread(offline_status)
+    @app.post(f"{api}/offline/model/download")
+    async def offline_model_download(body: ModelDownloadRequest):
+        m = _need_offline()
+        if not body.confirmed:
+            raise ApiError(400, "CONFIRMATION_REQUIRED", "Confirm the download first.")
+        if body.expected_bytes != m.size:
+            raise ApiError(409, "MODEL_CHANGED", "The download size changed. Review the download details again.")
+        await asyncio.to_thread(m.start_download)
+        return await asyncio.to_thread(offline_status)
+    @app.post(f"{api}/offline/model/cancel")
+    async def offline_model_cancel(_body: EmptyBody = Body(default_factory=EmptyBody)):
+        await asyncio.to_thread(_need_offline().cancel)
+        return await asyncio.to_thread(offline_status)
+    @app.post(f"{api}/offline/model/import")
+    async def offline_model_import(body: OfflineImportRequest):
+        await asyncio.to_thread(_need_offline().import_from, body.path)
+        return await asyncio.to_thread(offline_status)
+    @app.delete(f"{api}/offline/model")
+    async def offline_model_remove():
+        await asyncio.to_thread(_need_offline().remove)
+        return await asyncio.to_thread(offline_status)
     # ---- experimental speaker identification: model management (Step B) ----
     def _need_manager():
         if manager is None:
@@ -547,7 +590,7 @@ def main(argv: list[str] | None = None) -> None:
     repo = Repository(config.data_dir / "vinxa.db")
     speakers = SpeakerService(manager=ModelManager(config.speaker_models_dir))
     app = create_app(repo=repo, devices=devices, stt=stt, notes_provider=notes_provider, token=token,
-                     speakers=speakers)
+                     speakers=speakers, offline_stt=LocalWhisperProvider(OfflineModels(config.offline_models_dir)))
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))

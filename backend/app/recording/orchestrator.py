@@ -99,12 +99,16 @@ class ActiveSession:
     speakers: SessionSpeakers | None = None        # its RAM-only processor (None after stop/failure)
     remote_starts: dict[str, int] = field(default_factory=dict)  # remote segment id -> start_ms
     speakers_notified: bool = False
+    provider: object = None                        # the speech provider chosen for this session (online or offline)
 
 
 class Orchestrator:
     def __init__(self, repo: Repository, hub: EventHub, devices: DeviceProvider, stt: SttProvider | None,
                  on_session_saved: Callable[[str], None], notes_provider_name: str | None,
-                 clock: Callable[[], float] = time.monotonic, speakers: SpeakerService | None = None) -> None:
+                 clock: Callable[[], float] = time.monotonic, speakers: SpeakerService | None = None,
+                 offline_stt: SttProvider | None = None, offline_notes_name: str = "Local offline notes (rules, not AI)") -> None:
+        self.offline_stt = offline_stt
+        self.offline_notes_name = offline_notes_name
         self.repo = repo
         self.hub = hub
         self.devices = devices
@@ -187,8 +191,11 @@ class Orchestrator:
     def create_consent(self, req: ConsentRequest) -> ConsentReceipt:
         if req.notice_version != NOTICE_VERSION:
             raise ApiError(409, "CONSENT_OUTDATED", "The consent notice changed. Review it again.")
-        if req.mode != "online":
-            raise ApiError(409, "MODE_UNAVAILABLE", "Offline mode is not available yet.")
+        if req.mode == "offline":
+            problem = self.offline_stt.unavailable() if self.offline_stt is not None and hasattr(self.offline_stt, "unavailable") else (
+                "MODE_UNAVAILABLE", "Offline mode is not available in this build.")
+            if problem:
+                raise ApiError(409, problem[0], problem[1])
         if req.speaker_separation:
             # Feature-specific consent: needs the notice the user actually saw, the saved opt-in and a usable model.
             if req.speaker_notice_version != SPEAKER_NOTICE_VERSION:
@@ -231,8 +238,15 @@ class Orchestrator:
             rewind = getattr(self.devices, "rewind", None)
             if rewind is not None:
                 rewind()  # developer replay only: every new recording plays the files from their start
-            if self.stt is None:
+            offline = req.mode == "offline"
+            provider = self.offline_stt if offline else self.stt
+            if offline:
+                if req.language in ("hi", "hinglish"):
+                    raise ApiError(409, "LANGUAGE_UNSUPPORTED_OFFLINE", "Offline mode supports English only. Use online mode for Hindi or Hinglish.")
+                req = req.model_copy(update={"language": "en"})   # fixed English (auto-detect is unreliable offline)
+            if provider is None:
                 raise ApiError(503, "PROVIDER_NOT_CONFIGURED",
+                               "Offline transcription is not available in this build." if offline else
                                "Online transcription is not configured. Add GNANI_API_KEY to .env and restart.")
             # Validate both selections against one fresh scan (a cached UI list may be out of date).
             scan = await asyncio.to_thread(self.devices.list_devices)
@@ -243,14 +257,14 @@ class Orchestrator:
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
                 consent_at=receipt.accepted_at, mic_device_id=req.mic_device_id, mic_name=mic_name,
-                system_device_id=req.system_device_id, system_name=system_name, stt_provider=self.stt.name,
-                notes_provider=self.notes_provider_name, speaker_separation=separation,
+                system_device_id=req.system_device_id, system_name=system_name, stt_provider=provider.name,
+                notes_provider=self.offline_notes_name if offline else self.notes_provider_name, speaker_separation=separation,
                 speaker_consent_version=receipt.speaker_notice_version if separation else None,
                 speaker_consent_at=receipt.accepted_at if separation else None)
             self._loop = asyncio.get_running_loop()
             self.active = ActiveSession(id=session_id, mic_device_id=req.mic_device_id,
                                         system_device_id=req.system_device_id, mic_name=mic_name,
-                                        system_name=system_name, language=req.language, started_mono=self.clock())
+                                        system_name=system_name, language=req.language, started_mono=self.clock(), provider=provider)
             if separation and self.speakers is not None:
                 self.active.separation = True
                 self.active.speakers = self.speakers.create_session()
@@ -468,7 +482,7 @@ class Orchestrator:
     # ------------------------------------------------------------------ epochs
     async def _open_epoch(self) -> None:
         a = self.active
-        assert a is not None and self.stt is not None and self._loop is not None
+        assert a is not None and a.provider is not None and self._loop is not None
         a.epoch += 1
         epoch = a.epoch
         runtimes: dict[str, SourceRuntime] = {}
@@ -479,7 +493,7 @@ class Orchestrator:
                 # Shorter end-of-phrase silence only on the remote stream of speaker-separation sessions
                 # (fewer two-speaker phrases); normal sessions keep the provider default (600 ms).
                 extra = {"min_silence_ms": SEPARATION_SILENCE_MS} if (source == "system" and a.speakers) else {}
-                streams.append(self.stt.create_stream(source, a.language, self._result_handler(source, epoch),
+                streams.append(a.provider.create_stream(source, a.language, self._result_handler(source, epoch),
                                                       self._failure_handler(epoch),
                                                       on_activity=self._activity_handler(source, epoch),
                                                       on_gap=self._gap_handler(source, epoch),
