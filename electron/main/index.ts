@@ -790,8 +790,9 @@ app.whenReady().then(async () => {
   push({ kind: "app-status", status: appStatus() });
 
   if (SMOKE_DIR && backend.status === "ready") {
-    const speakersScenario = process.env.VINXA_SMOKE_SCENARIO === "speakers";
-    const run = speakersScenario ? (await import("./smoke-speakers")).runSpeakersSmoke : (await import("./smoke")).runSmoke;
+    const scenario = process.env.VINXA_SMOKE_SCENARIO;
+    const run = scenario === "speakers" ? (await import("./smoke-speakers")).runSpeakersSmoke
+      : scenario === "offline" ? (await import("./smoke-offline")).runOfflineSmoke : (await import("./smoke")).runSmoke;
     const ok = await run({
       navigate: (to, sessionId) => {
         showMain();

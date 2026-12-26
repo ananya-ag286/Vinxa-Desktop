@@ -104,6 +104,16 @@ Off by default and experimental: in our tests it labelled about 88% of speech co
 5. After the meeting, open the session: the **Speakers** panel lets you rename, merge and undo, and clicking a speaker name in the transcript moves that line to someone else. Names show in the transcript, search and Markdown export.
 6. **Possible names.** If someone introduces themselves ("I'm Priya", "my name is Rahul", "main Ananya hoon", "mera naam Rohan hai"), the Speakers panel suggests that name with the phrase it came from. Nothing is renamed until you Accept, Edit or Dismiss it. A name merely mentioned by someone else is never suggested, and two different names for one speaker give no suggestion.
 7. **Notes by speaker.** For these sessions the notes gain a "By speaker" section, speakers on decisions, and an owner for each action item. Ownership that the conversation does not clearly support is shown as "Needs confirmation" or "Unassigned", never guessed. Renaming a speaker updates the notes at once. If you merge speakers or move lines, the notes are marked "may be out of date"; regenerating them sends the transcript to the notes provider again, so Vinxa asks first.
+### Offline transcription (optional, English only)
+
+Offline mode transcribes on your PC with a downloaded speech model (Whisper base, about 148 MB, MIT licence). No audio or text is sent anywhere and no internet is used while recording; you choose **Online** or **Offline** for every recording and Vinxa never switches between them by itself.
+
+1. Install the optional component once: `cd backend` then `.venv\Scripts\python.exe -m pip install -r requirements-offline.txt`. Online recording does not need it.
+2. In **Settings > Offline transcription** choose **Download** (you confirm the size, source and licence; every file is checked against a fixed size and checksum) or **Import from folder...** for files you already have.
+3. When you start a recording (dashboard or `Ctrl+Alt+R`), pick **Offline** in the consent window. The wording changes to say that nothing leaves this PC.
+
+What to expect: English only (Hindi and Hinglish need online mode); captions about 1-2 seconds after each phrase ends; lower accuracy than online (roughly 5-11% of words wrong on clear English in our tests, more in noisy meetings); notes are basic (key lines, explicitly stated decisions and tasks) and made on this PC, not AI-written. Remote speaker identification (experimental) works the same way. Offline needs about 0.35 GB of memory and some CPU while recording.
+
 ## Configuration
 
 Keys are read only by the local Python backend from `.env` in the repository root. `.env` is gitignored; never commit it.
