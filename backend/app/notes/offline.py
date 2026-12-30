@@ -10,13 +10,14 @@ from collections import Counter
 
 import numpy as np
 
-from ..models import ActionItem, EvidenceStatement, Notes, Segment
+from ..models import ActionItem, EvidenceStatement, Notes, Segment, SpeakerContribution
 from ..storage.repository import utc_now
-from .speaker_notes import speaker_key_of
+from .speaker_notes import is_speaker_aware, speaker_key_of
 
 PROVIDER = "Local offline notes (rules, not AI)"
 MODEL = "extractive-rules-1"
 MAX_KEY_POINTS = 6
+MAX_CONTRIBUTIONS = 2
 _DAYS = (r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|today|next week|next month|end of (?:the )?(?:day|week|month)|"
          r"by \w+day|कल|परसों|आज|सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार|अगले हफ्ते|अगले सप्ताह|kal|parson|agle hafte|somvar|mangalvar|budhvar|guruvar|shukravar)")
 DUE = re.compile(_DAYS, re.I)
@@ -26,6 +27,9 @@ FIRST_PERSON = re.compile(r"\b(i(?:'ll| will| am going to)|i'?m going to|let me|
                           r"मैं .{0,30}(?:करूँगा|करूंगी|करूंगा|करूँगी|भेज दूँगा|भेज दूंगा|भेज दूँगी|भेज दूंगी)", re.I)
 OTHER_ACTION = re.compile(r"\b(we need to|you need to|someone (?:should|needs to|has to)|can you|could you|please (?:send|check|make|update|prepare|share)|"
                           r"(?:aap|tum) .{0,25}(?:kar dena|bhej dena|kar dijiye|bhej dijiye))\b|आप .{0,25}(?:कर दीजिए|भेज दीजिए|कर दें)|कर दीजिए|भेज दीजिए", re.I)
+HEDGE = re.compile(r"\b(maybe|might|perhaps|probably|possibly|i think|i guess|try to|trying to|hopefully|if (?:i|we) can|should be able|"
+                   r"shayad|koshish|agar ho saka)\b|शायद|कोशिश", re.I)
+CONDITIONAL = re.compile(r"\b(if we|unless|should we|did we|have we|whether we|once we)\b", re.I)
 FILLER = re.compile(r"^(um+|uh+|yeah|okay|ok|right|mm+|so|and|but|yes|no)\b[\s,.]*$", re.I)
 
 
@@ -55,24 +59,52 @@ def _central(segs: list[Segment], k: int) -> list[Segment]:
     return [segs[keep[i]] for i in sorted(np.argsort(-rank)[:k])]
 
 
+def _clean_line(text: str) -> str:
+    return " ".join(text.split())
+
+
 def build_offline_notes(segments: list[Segment]) -> Notes:
+    """Basic extractive notes. Nothing here is generated: every statement is a transcript line (or a speaker's central line)
+    and cites its segment id. Ownership is only set for a first-person commitment by an identified speaker; hedged or
+    unattributed commitments are "needs confirmation"; everything else is "unassigned". Deadlines are only the day words
+    found in the same line."""
     segs = sorted(segments, key=lambda s: (s.start_ms, s.id))
     summary = [EvidenceStatement(text=s.text[:600], evidence_segment_ids=[s.id]) for s in _central(segs, MAX_KEY_POINTS)]
+    aware = is_speaker_aware(segs, True)           # identified remote speakers exist: use the speaker-aware layout
+    contributions: list[SpeakerContribution] = []
+    if aware:
+        by_key: dict[str, list[Segment]] = {}
+        for s in segs:
+            by_key.setdefault(speaker_key_of(s), []).append(s)
+        for key in sorted(by_key, key=lambda k: (k != "you", k)):
+            if not (key == "you" or key.startswith("remote-")):
+                continue                            # unidentified voices get no summarised contribution
+            picks = _central(by_key[key], MAX_CONTRIBUTIONS) if len(by_key[key]) >= 2 else []
+            for s in picks:
+                if len(_tokens(s.text)) >= 6 and not FILLER.match(s.text):
+                    contributions.append(SpeakerContribution(speaker_key=key, text=_clean_line(s.text)[:600], evidence_segment_ids=[s.id]))
     decisions: list[EvidenceStatement] = []
     actions: list[ActionItem] = []
     for s in segs:
-        text = " ".join(s.text.split())
+        text = _clean_line(s.text)
         if len(_tokens(text)) < 4:
             continue
         key = speaker_key_of(s)
         identified = key == "you" or key.startswith("remote-")
-        if DECISION.search(text):
+        question = text.rstrip().endswith("?")
+        if DECISION.search(text) and not question and not CONDITIONAL.search(text):
             decisions.append(EvidenceStatement(text=text[:600], evidence_segment_ids=[s.id], speaker_keys=[key] if identified else []))
         first = FIRST_PERSON.search(text)
         if first or OTHER_ACTION.search(text):
             m = DUE.search(text)
-            owner = bool(first) and identified
+            hedged = bool(HEDGE.search(text))
+            if first and identified and not hedged:
+                status, owner_key = "speaker", key
+            elif first:                              # someone committed, but who (or how firmly) is not established
+                status, owner_key = "needs_confirmation", (key if identified else None)
+            else:
+                status, owner_key = "unassigned", None
             actions.append(ActionItem(task=text[:400], due_date_text=m.group(0)[:80] if m else None, evidence_segment_ids=[s.id],
-                                      owner_status="speaker" if owner else "unassigned", owner_key=key if owner else None))
+                                      owner_status=status, owner_key=owner_key))
     return Notes(provider=PROVIDER, model=MODEL, generated_at=utc_now(), summary=summary[:25], decisions=decisions[:25],
-                 action_items=actions[:25])
+                 action_items=actions[:25], speaker_aware=aware, speaker_contributions=contributions[:20])

@@ -66,7 +66,7 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
           ) : (
             <li>Meeting notes are not configured, so the transcript stays on this PC.</li>
           )}
-          <li>Sessions are saved on this PC. Providers may keep data under their own policies.</li>
+          <li>{details.mode === "offline" ? "Sessions are saved on this PC only." : "Sessions are saved on this PC. Providers may keep data under their own policies."}</li>
         </ul>
         {offered && <SpeakerConsentOption checked={speakerAgreed} onChange={setSpeakerAgreed} />}
         <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line bg-canvas px-3 py-2.5">

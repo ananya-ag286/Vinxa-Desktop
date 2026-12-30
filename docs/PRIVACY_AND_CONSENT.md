@@ -65,6 +65,9 @@ Record chosen model, account configuration, endpoint, retention/training setting
 - Offline mode is chosen explicitly for each recording and has its own consent wording: speech is transcribed on this PC, no audio or text is sent to any service, and no internet connection is used while recording. An offline recording is never sent to the online speech or notes providers, also not afterwards: its notes are the basic rule-based notes made on this PC. If the offline engine fails, the recording stops with an error; Vinxa does not switch to online processing.
 - Audio is held in memory only while a phrase is being transcribed; nothing is written to disk or logged. The model pack is downloaded only after you confirm (about 148 MB, size and checksum verified) or imported from a folder you choose; removing it is refused while a recording uses it.
 - The existing protections are unchanged: consent before any capture (including shortcuts and tray), no raw audio storage, no persistent voiceprints, no cross-meeting recognition.
+- The optional mode suggestion (off by default) makes one TCP connection test to the online provider's host to see whether it can be reached. No audio, text or key is sent. It only advises; the mode never changes without your action, the consent for the mode you pick is still required, and a running offline recording is never moved to the cloud.
+- The offline consent wording no longer mentions provider retention, because nothing is sent to a provider in offline mode.
+- Experimental offline options (provisional captions, word-level speaker split) run on this PC with the same in-memory audio and the same model; they add no data to disk and no new network use. Offline notes are rule-based (not AI), are built from the saved transcript on this PC, and rebuilding them sends nothing anywhere.
 
 ## Permanent deletion workflow
 

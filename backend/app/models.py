@@ -222,6 +222,9 @@ class SettingsPatch(Strict):
     # Experimental speaker separation; accepted only in builds started with VINXA_EXPERIMENTAL_SPEAKERS=1
     # (not exposed to the renderer until the consent UI exists, Phase 1.2 Step C).
     speaker_separation: bool | None = None
+    mode_recommendation: bool | None = None  # show a (never automatic) mode suggestion before recording
+    offline_interim: bool | None = None  # experimental provisional offline captions
+    offline_word_split: bool | None = None  # experimental word-level speaker split (offline, speaker sessions)
 
 
 class RestartAudioRequest(Strict):

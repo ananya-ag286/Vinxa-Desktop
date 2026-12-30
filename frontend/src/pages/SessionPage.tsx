@@ -1,7 +1,7 @@
 import { ArrowLeft, Check, CheckSquare, Download, FileText, Lightbulb, ListChecks, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type ActionItem, type Language, type Notes, type Segment, type Session } from "../../../electron/shared/contract";
-import { NotesStatusBadge, SessionStatusBadge } from "../components/status";
+import { ModeBadge, NotesStatusBadge, SessionStatusBadge } from "../components/status";
 import { SpeakersPanel } from "../components/SpeakersPanel";
 import { speakerColor } from "../lib/speakers";
 import { TranscriptLine } from "../components/Transcript";
@@ -94,7 +94,7 @@ export function SessionPage({ id, back }: { id: string; back: () => void }) {
             <span className="tnum">{duration(session.active_duration_ms)}</span><span aria-hidden>·</span>
             <span>{LANGUAGE_LABELS[session.language as Language] ?? session.language}</span><span aria-hidden>·</span>
             <span>{session.stt_provider}</span>
-            <SessionStatusBadge status={session.status} />
+            <ModeBadge mode={session.mode} /><SessionStatusBadge status={session.status} />
           </p>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -213,6 +213,7 @@ function NotesPanel({ session, notes, jumpTo, retry, busy, regenerate, regenerat
   regenerate: () => void; regenerating: boolean;
 }) {
   const [confirmRegen, setConfirmRegen] = useState(false);
+  const offlineSession = session.mode === "offline";
   const status = session.notes_status;
   if (status === "pending" || status === "generating") {
     return (
@@ -249,10 +250,12 @@ function NotesPanel({ session, notes, jumpTo, retry, busy, regenerate, regenerat
         </Banner>
       )}
       <Dialog open={confirmRegen} onClose={() => setConfirmRegen(false)} title="Regenerate the notes?"
-        description={`The transcript text will be sent to ${session.notes_provider ?? "the notes provider"} again, which uses API credits. The current notes stay until the new ones are ready.`}
+        description={offlineSession
+          ? "The basic notes will be rebuilt on this PC from the saved transcript. Nothing is sent anywhere and no credits are used. They are made by simple rules, not AI."
+          : `The transcript text will be sent to ${session.notes_provider ?? "the notes provider"} again, which uses API credits. The current notes stay until the new ones are ready.`}
         footer={<>
           <Button onClick={() => setConfirmRegen(false)} data-autofocus>Cancel</Button>
-          <Button variant="primary" onClick={() => { setConfirmRegen(false); regenerate(); }}>Send and regenerate</Button>
+          <Button variant="primary" onClick={() => { setConfirmRegen(false); regenerate(); }}>{offlineSession ? "Regenerate on this PC" : "Send and regenerate"}</Button>
         </>} />
       <Card className="p-5">
         <SectionTitle aside={<span className="text-[11.5px] text-faint">{notes.provider}</span>}>Summary</SectionTitle>

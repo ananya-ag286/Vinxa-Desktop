@@ -25,6 +25,7 @@ from ..models import (ApiErrorDetail, ConsentRequest, Interim, RecordingState, S
 from ..storage.repository import Repository, utc_now
 from ..speakers import EngineUnavailable, LabelResult, SessionSpeakers, SpeakerService
 from ..speakers.separator import FALLBACK_KEY, FALLBACK_LABEL, PENDING_KEY
+from ..speakers.wordsplit import split_at_change
 from ..transcription.base import SttFailure, SttProvider, SttResult, SttStream
 
 log = logging.getLogger("vinxa.recording")
@@ -97,6 +98,7 @@ class ActiveSession:
     final_count: int = 0
     separation: bool = False                       # experimental speaker separation for this session
     speakers: SessionSpeakers | None = None        # its RAM-only processor (None after stop/failure)
+    pending_words: dict[str, tuple] = field(default_factory=dict)   # experimental word split: late-labelled lines awaiting their label
     remote_starts: dict[str, int] = field(default_factory=dict)  # remote segment id -> start_ms
     speakers_notified: bool = False
     provider: object = None                        # the speech provider chosen for this session (online or offline)
@@ -268,9 +270,15 @@ class Orchestrator:
             if separation and self.speakers is not None:
                 self.active.separation = True
                 self.active.speakers = self.speakers.create_session()
+                if offline and self.repo.get_settings().get("offline_word_split"):
+                    self.active.speakers.word_split = True      # experimental; also needs Whisper word times (set below)
                 self.hub.emit("speakers.status", session_id, {"state": "active", "message": None})
             elif speakers_error:
                 self.hub.emit("speakers.status", session_id, {"state": "unavailable", "message": speakers_error})
+            if offline and hasattr(provider, "interim"):
+                provider.interim = bool(self.repo.get_settings().get("offline_interim"))   # experimental, off by default
+            if offline and hasattr(provider, "word_timestamps"):
+                provider.word_timestamps = bool(self.active.speakers is not None and self.active.speakers.word_split)
             self.error = None
             self._set_state("starting")
             try:
@@ -658,11 +666,17 @@ class Orchestrator:
             spk_key, spk_text, change = res.key, self.repo.speaker_display(a.id, res.key, res.label), res.speaker_change
         else:
             spk_key, spk_text, change = PENDING_KEY, FALLBACK_LABEL, False
+        cut = self._word_split(res, r, offset_ms, start_ms, end_ms)
+        if cut is not None and res is not None and res.split is not None:
+            await self._insert_split_final(a, epoch, r, res, cut, segment_id, start_ms, end_ms, cleared)
+            return
         segment = Segment(id=segment_id, session_id=a.id, source="system", speaker=spk_text, stream_epoch=epoch,
                           start_ms=start_ms, end_ms=end_ms, text=r.text, confidence=r.confidence,
                           language_detected=r.language, speaker_key=spk_key, speaker_change=change)
         if not self.repo.insert_segment(segment, f"system:{epoch}:{r.result_key}:0"):
             return
+        if res is None and r.words and a.speakers is not None and a.speakers.word_split:
+            a.pending_words[segment_id] = (r, offset_ms, start_ms, end_ms, epoch)     # a late label may still split this line
         a.final_count += 1
         a.remote_starts[segment_id] = start_ms
         self.hub.emit("transcript.final", a.id, {"segment": segment.model_dump(),
@@ -671,6 +685,37 @@ class Orchestrator:
             loop, session_id = self._loop, a.id
             fut.add_done_callback(lambda f: loop.call_soon_threadsafe(self._apply_late_label, a, session_id,
                                                                      segment_id, start_ms, f))
+
+    @staticmethod
+    def _word_split(res: LabelResult | None, r: SttResult, offset_ms: int, start_ms: int, end_ms: int):
+        if res is None or res.split is None or not r.words:
+            return None
+        return split_at_change(r.text, r.words, offset_ms, start_ms, end_ms, res.split.switch_ms)
+
+    async def _insert_split_final(self, a: ActiveSession, epoch: int, r: SttResult, res: LabelResult, cut, segment_id: str,
+                                  start_ms: int, end_ms: int, cleared) -> None:
+        """Experimental: store one remote phrase as two lines, each with its own speaker. The words are exactly the original ones."""
+        plan = res.split
+        assert plan is not None
+        first_res = LabelResult(plan.first_key, plan.first_label)
+        second_res = LabelResult(plan.second_key, plan.second_label)
+        self._note_speaker(a, first_res, start_ms)
+        self._note_speaker(a, second_res, cut.split_ms)
+        first = Segment(id=segment_id, session_id=a.id, source="system", stream_epoch=epoch, start_ms=start_ms, end_ms=cut.split_ms,
+                        speaker=self.repo.speaker_display(a.id, plan.first_key, plan.first_label), text=cut.first_text,
+                        confidence=r.confidence, language_detected=r.language, speaker_key=plan.first_key)
+        second = Segment(id=str(uuid.uuid4()), session_id=a.id, source="system", stream_epoch=epoch, start_ms=cut.split_ms, end_ms=end_ms,
+                         speaker=self.repo.speaker_display(a.id, plan.second_key, plan.second_label), text=cut.second_text,
+                         confidence=r.confidence, language_detected=r.language, speaker_key=plan.second_key)
+        if not self.repo.insert_segment(first, f"system:{epoch}:{r.result_key}:0"):
+            return
+        self.repo.insert_segment(second, f"system:{epoch}:{r.result_key}:1")
+        a.final_count += 2
+        a.remote_starts[first.id] = start_ms
+        a.remote_starts[second.id] = cut.split_ms
+        self.hub.emit("transcript.final", a.id, {"segment": first.model_dump(),
+                                                 "clears_utterance_id": cleared.utterance_id if cleared else None})
+        self.hub.emit("transcript.final", a.id, {"segment": second.model_dump(), "clears_utterance_id": None})
 
     def _note_speaker(self, a: ActiveSession, res: LabelResult, start_ms: int) -> None:
         if res.failed:
@@ -687,11 +732,34 @@ class Orchestrator:
         except Exception:
             res = LabelResult(FALLBACK_KEY, FALLBACK_LABEL, failed=True)
         self._note_speaker(a, res, start_ms)
+        pending = a.pending_words.pop(segment_id, None)
+        if pending is not None and res.split is not None and not res.failed:
+            r, offset_ms, s_ms, e_ms, epoch = pending
+            cut = self._word_split(res, r, offset_ms, s_ms, e_ms)
+            if cut is not None and self._apply_late_split(a, session_id, segment_id, r, res, cut, e_ms, epoch):
+                return
         key, label = (FALLBACK_KEY, FALLBACK_LABEL) if res.failed else (res.key, res.label)
         if self.repo.assign_segment_speaker(session_id, segment_id, key, label, res.speaker_change):
             self.hub.emit("segment.speaker_updated", session_id, {
                 "segment_id": segment_id, "speaker_key": key, "speaker": self.repo.speaker_display(session_id, key, label),
                 "speaker_change": res.speaker_change})
+
+    def _apply_late_split(self, a: ActiveSession, session_id: str, segment_id: str, r: SttResult, res: LabelResult, cut, end_ms: int, epoch: int) -> bool:
+        plan = res.split
+        assert plan is not None
+        second = Segment(id=str(uuid.uuid4()), session_id=session_id, source="system", stream_epoch=epoch, start_ms=cut.split_ms, end_ms=end_ms,
+                         speaker=self.repo.speaker_display(session_id, plan.second_key, plan.second_label), text=cut.second_text,
+                         confidence=r.confidence, language_detected=r.language, speaker_key=plan.second_key)
+        if not self.repo.split_segment(session_id, segment_id, r.text, cut.first_text, plan.first_key, plan.first_label, second,
+                                       f"{segment_id}:split"):
+            return False
+        self._note_speaker(a, LabelResult(plan.second_key, plan.second_label), cut.split_ms)
+        a.remote_starts[second.id] = cut.split_ms
+        self.hub.emit("segment.split", session_id, {
+            "segment_id": segment_id, "text": cut.first_text, "end_ms": cut.split_ms, "speaker_key": plan.first_key,
+            "speaker": self.repo.speaker_display(session_id, plan.first_key, plan.first_label), "speaker_change": False,
+            "new_segment": second.model_dump()})
+        return True
 
     async def _finish_speakers(self, a: ActiveSession, correct: bool) -> None:
         """Stop speaker processing for the session: drain, optionally correct labels, release all
@@ -718,6 +786,7 @@ class Orchestrator:
         finally:
             sp.release()
             a.remote_starts.clear()
+            a.pending_words.clear()
 
     def _activity_handler(self, source: Source, epoch: int):
         async def handler(activity: str) -> None:

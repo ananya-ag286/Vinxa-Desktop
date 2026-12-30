@@ -55,3 +55,24 @@ def test_real_offline_session_end_to_end(harness, tmp_path):
     assert len(text.split()) > 15 and {"You"} & {s.speaker for s in segs}
     assert wait_for(lambda: client.get(f"/api/v1/sessions/{sid}").json()["session"]["notes_status"] == "ready", timeout=20)
     assert stt.streams == [] and notes.calls == []
+
+
+def test_real_whisper_words_reproduce_the_phrase_text(tmp_path):
+    """Word-level attribution relies on Whisper word tokens joining back into the exact phrase (checked with the real engine)."""
+    import wave
+    import numpy as np
+    pytest.importorskip("faster_whisper")
+    models = OfflineModels(tmp_path / "pack")
+    models.import_from(str(pack_folder(tmp_path)))
+    from app.transcription.local_whisper import WhisperEngine
+    from app.speakers.wordsplit import _join, _norm
+    with wave.open(str(AUDIO / "meeting_system.wav"), "rb") as w:
+        assert w.getframerate() == 16000 and w.getnchannels() == 1
+        audio = np.frombuffer(w.readframes(16000 * 10), dtype="<i2").astype(np.float32) / 32768.0
+    eng = WhisperEngine(models.whisper_dir, 4)
+    text, words = eng.transcribe_words(audio)
+    from app.transcription.base import Word
+    ws = tuple(Word(t, a, b) for t, a, b in words)
+    print(text)
+    assert len(ws) >= 8 and _join(ws) == _norm(text)
+    assert all(a <= b for _, a, b in words) and all(words[i][1] <= words[i + 1][1] for i in range(len(words) - 1))

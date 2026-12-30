@@ -4,6 +4,7 @@ import {
   LANGUAGE_LABELS, type Language, type Mode, type Readiness, type SessionListItem, type Settings,
 } from "../../../electron/shared/contract";
 import { ConsentDialog } from "../components/ConsentDialog";
+import { ModeNotice } from "../components/ModeNotice";
 import { ModeSelect } from "../components/ModeSelect";
 import { DevicePicker } from "../components/DevicePicker";
 import { LevelMeter, NotesStatusBadge, RecordingIndicator } from "../components/status";
@@ -42,7 +43,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
       setSettings(s);
       setReadiness(r);
       setLanguage(s.language ?? "auto");
-      setMode(s.default_mode === "offline" && r.offline_ready ? "offline" : "online");
+      setMode(s.default_mode === "offline" ? "offline" : "online");
     } catch (e) {
       setLoadError(errorMessage(e));
     }
@@ -187,6 +188,8 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
                 </Field>
               </div>
             </div>
+            <div className="px-5 pb-1 empty:hidden"><ModeNotice mode={mode} readiness={readiness} suggest={!!settings?.mode_recommendation} disabled={live.state !== "idle"}
+              onUse={(m) => { setMode(m); void call(bridge().updateSettings({ default_mode: m })).catch(() => undefined); }} /></div>
             {readiness.issues.length > 0 && (
               <div className="space-y-2 px-5 pb-1">
                 {readiness.issues.map((i) => <Banner key={i.code} tone={i.code.startsWith("NOTES") ? "warn" : "error"} title={i.message} />)}

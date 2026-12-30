@@ -114,6 +114,8 @@ Offline mode transcribes on your PC with a downloaded speech model (Whisper base
 
 What to expect: English only (Hindi and Hinglish need online mode); captions about 1-2 seconds after each phrase ends; lower accuracy than online (roughly 5-11% of words wrong on clear English in our tests, more in noisy meetings); notes are basic (key lines, explicitly stated decisions and tasks) and made on this PC, not AI-written. Remote speaker identification (experimental) works the same way. Offline needs about 0.35 GB of memory and some CPU while recording.
 
+Mode choices stay with you. A saved Offline preference that cannot run (for example the model was removed) stays selected and the app explains why; it never switches to Online by itself, and an offline recording is never sent to the cloud. Sessions and library rows show an Online or Offline badge, and the floating captions show the active mode. Optional settings (all off by default, in **Settings > Mode options**): a mode suggestion before you start (a connection test only, nothing is sent), experimental provisional offline captions, and an experimental word-level speaker split for offline recordings with speaker identification. Offline notes add per-speaker key lines when speakers were identified, mark uncertain owners as "Needs confirmation", and can be rebuilt on this PC at any time.
+
 ## Configuration
 
 Keys are read only by the local Python backend from `.env` in the repository root. `.env` is gitignored; never commit it.

@@ -66,6 +66,8 @@ export function Overlay() {
         <span className={cx("text-[11.5px]", status === "reconnecting" || status === "restarting-audio" ? "text-[#f2b45a]" : "text-[#8a8a92]")}
           aria-live="polite">{STATUS_LABEL[status]}</span>
         {live.replay && <span className="text-[11px] text-[#f2b45a]">Replay</span>}
+        {live.session && (<span className="truncate text-[11px] text-[#8a8a92]" title={`${live.session.mode === "offline" ? "Offline" : "Online"} · ${live.session.stt_provider}`}>
+          {live.session.mode === "offline" ? "Offline · English" : `Online · ${live.session.stt_provider}`}</span>)}
         <div className="ml-auto flex items-center gap-0.5">
           {paused ? (
             <OverlayButton label="Resume" onClick={act(() => call(bridge().resume()))} disabled={live.state !== "paused"}><Play size={14} /></OverlayButton>

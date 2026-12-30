@@ -91,6 +91,7 @@ export function settingsPatch(v: unknown): Partial<Settings> {
     else if (key === "language_manual") out.language_manual = o[key] === true;
     else if (key === "speaker_separation") out.speaker_separation = o[key] === true; // availability is validated by the backend
     else if (key === "default_mode") out.default_mode = o[key] === "offline" ? "offline" : "online";   // explicit user choice
+    else if (key === "mode_recommendation" || key === "offline_interim" || key === "offline_word_split") out[key] = o[key] === true;
     else throw new InvalidInput("Unknown setting.");
   }
   return out;

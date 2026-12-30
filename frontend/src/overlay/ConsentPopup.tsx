@@ -2,6 +2,7 @@ import { ChevronDown, Minus, Mic, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type Mode, type Readiness, type Settings } from "../../../electron/shared/contract";
 import { DevicePicker } from "../components/DevicePicker";
+import { ModeNotice } from "../components/ModeNotice";
 import { ModeSelect } from "../components/ModeSelect";
 import { SpeakerConsentOption } from "../components/SpeakerConsentOption";
 import { Banner, Button, IconButton } from "../components/ui";
@@ -32,7 +33,7 @@ export function ConsentPopup() {
 
   const loadContext = useCallback(() => {
     Promise.all([call(bridge().getSettings()), call(bridge().getReadiness())])
-      .then(([s, r]) => { setSettings(s); setReadiness(r); setMode(s.default_mode === "offline" && r.offline_ready ? "offline" : "online"); })
+      .then(([s, r]) => { setSettings(s); setReadiness(r); setMode(s.default_mode === "offline" ? "offline" : "online"); })
       .catch((e) => setError(errorMessage(e)));
   }, []);
 
@@ -69,7 +70,8 @@ export function ConsentPopup() {
   // The experimental option is offered only when it is enabled in Settings (and therefore installed).
   const speakerOffered = settings?.speaker_separation === true;
   const offlineAvailable = !!readiness?.offline_ready;
-  const tall = speakerOffered || offlineAvailable;   // more rows: the window grows instead of scrolling
+  const showMode = offlineAvailable || mode === "offline";
+  const tall = speakerOffered || showMode || !!settings?.mode_recommendation;   // more rows: the window grows instead of scrolling
   useEffect(() => {
     void getBridge()?.setConsentTall(tall);
   }, [tall]);
@@ -94,7 +96,7 @@ export function ConsentPopup() {
     setBusy(true);
     setError(null);
     try {
-      await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system, ...(offlineAvailable ? { default_mode: mode } : {}) }));
+      await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system, ...(showMode ? { default_mode: mode } : {}) }));
       await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language: mode === "offline" ? "en" : language,
         ...(mode === "offline" ? { mode: "offline" as const } : {}),
         ...(speakerOffered && speakerAgreed ? { speaker_separation: true } : {}) }));
@@ -138,7 +140,8 @@ export function ConsentPopup() {
             </div>
           </div>
         )}
-        {offlineAvailable && <ModeSelect compact mode={mode} offlineReady onlineName={readiness?.stt_provider} onChange={setMode} />}
+        {showMode && <ModeSelect compact mode={mode} offlineReady={offlineAvailable} onlineName={readiness?.stt_provider} onChange={setMode} />}
+        <ModeNotice mode={mode} readiness={readiness} suggest={!!settings?.mode_recommendation} onUse={setMode} disabled={busy} />
         <ul className="list-disc space-y-0.5 pl-4">
           <li>Captures your microphone and <strong className="font-semibold text-ink">all sound on the selected output</strong>, including notifications.</li>
           {mode === "offline" ? (
@@ -146,7 +149,7 @@ export function ConsentPopup() {
           ) : (
             <li>Live audio goes to <strong className="font-semibold text-ink">{readiness?.stt_provider ?? "the speech service"}</strong> ({LANGUAGE_LABELS[language]}); after you stop, transcript text goes to {readiness?.notes_provider ? <strong className="font-semibold text-ink">{readiness.notes_provider}</strong> : "no one (notes off)"} for notes.</li>
           )}
-          <li>Saved on this PC. Providers may keep data under their own policies.</li>
+          <li>{mode === "offline" ? "Saved on this PC only." : "Saved on this PC. Providers may keep data under their own policies."}</li>
         </ul>
         {speakerOffered && <SpeakerConsentOption compact checked={speakerAgreed} onChange={setSpeakerAgreed} />}
         {blocking.map((i) => <Banner key={i.code} tone="error" title={i.message} />)}

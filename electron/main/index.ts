@@ -509,6 +509,7 @@ function registerIpc() {
     return null;
   });
   handle(IPC.getOfflineInfo, () => backend.request("GET", "/offline"));
+  handle(IPC.getModeRecommendation, () => backend.request("GET", "/mode/recommendation"));
   handle(IPC.downloadOfflineModel, (bytes) =>
     backend.request("POST", "/offline/model/download", { confirmed: true, expected_bytes: v.modelBytes(bytes) }));
   handle(IPC.cancelOfflineModelDownload, () => backend.request("POST", "/offline/model/cancel", {}));

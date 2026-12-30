@@ -300,6 +300,39 @@ class Repository:
             )
             return cur.rowcount == 1
 
+    def split_segment(self, session_id: str, segment_id: str, original_text: str, first_text: str, first_speaker_key: str,
+                      first_label: str, second: Segment, second_result_key: str) -> bool:
+        """Experimental word-level attribution: cut a stored remote line into two. One transaction; only when the line still
+        has its original text and the user has not assigned its speaker. The two texts together are the original words."""
+        first_display = self.speaker_display(session_id, first_speaker_key, first_label)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                return self._split_locked(session_id, segment_id, original_text, first_text, first_speaker_key, first_display, second,
+                                          second_result_key)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _split_locked(self, session_id, segment_id, original_text, first_text, first_speaker_key, first_display, second, second_result_key) -> bool:
+        if True:
+            cur = self._conn.execute(
+                """UPDATE segments SET text = ?, end_ms = ?, speaker_key = ?, speaker = ?, speaker_change = 0
+                   WHERE session_id = ? AND id = ? AND source = 'system' AND speaker_locked = 0 AND text = ?""",
+                (first_text, second.start_ms, first_speaker_key, first_display, session_id, segment_id, original_text))
+            if cur.rowcount != 1:
+                self._conn.execute("ROLLBACK")
+                return False
+            self._conn.execute(
+                """INSERT OR IGNORE INTO segments (id, session_id, source, speaker, stream_epoch, start_ms,
+                       end_ms, text, confidence, language_detected, result_key, created_at, speaker_key,
+                       speaker_change, speaker_locked)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)""",
+                (second.id, session_id, second.source, second.speaker, second.stream_epoch, second.start_ms, second.end_ms,
+                 second.text, second.confidence, second.language_detected, second_result_key, utc_now(), second.speaker_key))
+            self._conn.execute("COMMIT")
+            return True
+
     # ---- session speakers (experimental speaker separation; no voice data) ----
     def ensure_speaker(self, session_id: str, speaker_key: str, label: str, first_ms: int) -> None:
         with self._lock:

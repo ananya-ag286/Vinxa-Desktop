@@ -92,6 +92,18 @@ describe("speaker label events", () => {
     expect(s.finals).toHaveLength(1);
     expect(s.finals[0]!.speaker).toBe("Unknown Speaker");
   });
+  it("applies a word-level split in place, adds the second part once and keeps every word", () => {
+    const first = { ...seg("a", 500, "system"), text: "so the budget is fine and then I think we should wait" };
+    let s = liveReducer(recording, { type: "event", event: ev("transcript.final", { segment: first }) });
+    const split = { segment_id: "a", text: "so the budget is fine", end_ms: 2500, speaker_key: "remote-1", speaker: "Remote 1",
+      new_segment: { ...seg("a2", 2500, "system"), text: "and then I think we should wait", speaker_key: "remote-2", speaker: "Remote 2" } };
+    s = liveReducer(s, { type: "event", event: ev("segment.split", split, 2) });
+    expect(s.finals.map((f) => f.id)).toEqual(["a", "a2"]);
+    expect(s.finals.map((f) => f.text).join(" ")).toBe(first.text);
+    expect(s.finals.map((f) => f.speaker)).toEqual(["Remote 1", "Remote 2"]);
+    const again = liveReducer(s, { type: "event", event: ev("segment.split", split, 3) });
+    expect(again.finals).toHaveLength(2);
+  });
   it("keeps the fallback notice for its session, even when it arrives before the state event", () => {
     let s = liveReducer(initialLive, { type: "event", event: ev("speakers.status", { state: "unavailable", message: "The model is missing." }) });
     expect(s.speakerNotice).toEqual({ sessionId: "s1", message: "The model is missing." });

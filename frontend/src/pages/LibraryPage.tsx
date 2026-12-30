@@ -1,7 +1,7 @@
 import { Library, Search, SearchX, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { SessionListItem } from "../../../electron/shared/contract";
-import { NotesStatusBadge, SessionStatusBadge } from "../components/status";
+import { ModeBadge, NotesStatusBadge, SessionStatusBadge } from "../components/status";
 import { Banner, Button, Card, EmptyState, IconButton, Spinner } from "../components/ui";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { duration, relativeDay, snippetParts } from "../lib/format";
@@ -107,7 +107,7 @@ export function LibraryPage({ openSession, goRecord }: { openSession: (id: strin
                     <div className="flex flex-col items-end gap-1.5 text-right">
                       <span className="text-[12.5px] text-ink-2">{relativeDay(s.created_at)}</span>
                       <span className="flex items-center gap-1.5">
-                        <SessionStatusBadge status={s.status} />
+                        <ModeBadge mode={s.mode} /><SessionStatusBadge status={s.status} />
                         <NotesStatusBadge status={s.notes_status} />
                         <span className="tnum text-[12px] text-muted">{duration(s.active_duration_ms)}</span>
                       </span>

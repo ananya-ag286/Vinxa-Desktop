@@ -187,6 +187,8 @@ export interface Snapshot {
 export interface Readiness {
   online_ready: boolean;
   offline_ready: boolean;
+  /** Why offline cannot start (null when ready). Shown instead of silently switching to online. */
+  offline_unavailable_reason?: { code: string; message: string } | null;
   notes_ready: boolean;
   stt_provider: string | null;
   stt_model: string | null;
@@ -277,6 +279,20 @@ export interface Settings {
   default_mode: Mode;
   /** Experimental speaker identification preference. Saving it is not consent: each recording asks again. */
   speaker_separation?: boolean;
+  /** Show a suggestion (never an automatic switch) for the recording mode. */
+  mode_recommendation?: boolean;
+  /** Experimental: provisional offline captions. Off by default. */
+  offline_interim?: boolean;
+  /** Experimental: word-level speaker split for offline speaker sessions. Off by default. */
+  offline_word_split?: boolean;
+}
+export interface ModeRecommendation {
+  enabled: boolean;
+  recommended: Mode | null;
+  reason: string;
+  online_configured?: boolean;
+  online_reachable?: boolean;
+  offline_available?: boolean;
 }
 
 export interface SessionListItem {
@@ -407,6 +423,7 @@ export interface VinxaBridge {
   reassignSegment(id: string, segmentId: string, speakerKey: string): Promise<IpcResult<SpeakerList>>;
   undoSpeakerEdit(id: string): Promise<IpcResult<SpeakerList>>;
   getOfflineInfo(): Promise<IpcResult<OfflineInfo>>;
+  getModeRecommendation(): Promise<IpcResult<ModeRecommendation>>;
   /** `expectedBytes` must equal the size the user was shown and confirmed. */
   downloadOfflineModel(expectedBytes: number): Promise<IpcResult<OfflineInfo>>;
   cancelOfflineModelDownload(): Promise<IpcResult<OfflineInfo>>;
@@ -463,6 +480,7 @@ export const IPC = {
   reassignSegment: "vinxa:reassign-segment",
   undoSpeakerEdit: "vinxa:undo-speaker-edit",
   getOfflineInfo: "vinxa:get-offline-info",
+  getModeRecommendation: "vinxa:get-mode-recommendation",
   downloadOfflineModel: "vinxa:download-offline-model",
   cancelOfflineModelDownload: "vinxa:cancel-offline-model",
   importOfflineModel: "vinxa:import-offline-model",

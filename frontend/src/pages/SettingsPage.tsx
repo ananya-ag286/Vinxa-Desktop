@@ -1,6 +1,7 @@
 import { FolderOpen, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LANGUAGE_LABELS, type Language, type OverlayPrefs, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { ModeOptionsCard } from "../components/ModeOptionsCard";
 import { OfflineSettingsCard } from "../components/OfflineSettingsCard";
 import { SpeakerSettingsCard } from "../components/SpeakerSettingsCard";
 import { Badge, Banner, Button, Card, Kbd, SectionTitle, Select, Spinner } from "../components/ui";
@@ -104,6 +105,7 @@ export function SettingsPage() {
       </Card>
 
       <OfflineSettingsCard />
+      <ModeOptionsCard />
       <LanguageCard />
       <SpeakerSettingsCard />
 

@@ -1,4 +1,4 @@
-import type { NotesStatus, RecordingState, SessionStatus } from "../../../electron/shared/contract";
+import type { Mode, NotesStatus, RecordingState, SessionStatus } from "../../../electron/shared/contract";
 import { Badge, cx } from "./ui";
 
 export const STATE_LABEL: Record<RecordingState, string> = {
@@ -65,4 +65,9 @@ export function LevelMeter({ value, label, active }: { value: number; label: str
       ))}
     </div>
   );
+}
+
+/** Online / Offline label (text plus icon-free wording, so it never relies on colour). */
+export function ModeBadge({ mode }: { mode: Mode }) {
+  return <Badge tone={mode === "offline" ? "accent" : "neutral"}>{mode === "offline" ? "Offline" : "Online"}</Badge>;
 }

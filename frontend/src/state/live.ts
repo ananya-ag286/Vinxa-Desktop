@@ -159,6 +159,19 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
         speaker_change: p.speaker_change === true };
       return { ...base, finals };
     }
+    case "segment.split": {
+      // Experimental word-level attribution: a stored line was cut into two. The first part keeps its id and place, the second is new.
+      // The two texts are the original words, so nothing is lost. Repeating the event changes nothing.
+      if (ev.session_id !== s.session?.id) return base;
+      const id = String(p.segment_id ?? "");
+      const idx = s.finals.findIndex((f) => f.id === id);
+      const added = p.new_segment as Segment | undefined;
+      if (idx < 0 || !added || s.finals.some((f) => f.id === added.id)) return base;
+      const finals = s.finals.slice();
+      finals[idx] = { ...finals[idx]!, text: String(p.text ?? finals[idx]!.text), end_ms: Number(p.end_ms) || finals[idx]!.end_ms,
+        speaker: String(p.speaker ?? finals[idx]!.speaker), speaker_key: String(p.speaker_key ?? ""), speaker_change: false };
+      return { ...base, finals: insertFinal(finals, added) };
+    }
     case "speakers.status": {
       if (!ev.session_id) return base;
       return { ...base, speakerNotice: p.state === "unavailable"

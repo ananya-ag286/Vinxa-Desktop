@@ -19,7 +19,7 @@ curious confused worried wondering afraid thanks thank please again everyone all
 hi hello hey from with in on at to of for by monday tuesday wednesday thursday friday saturday sunday january february
 march april may june july august september october november december google meet zoom teams today tomorrow yesterday
 theek thik yahan yaha wahan abhi bhi bahut sab kal aaj nahi nahin kuch aap tum ghar office taiyaar tayyar hazir khush
-pareshan bimaar thaka thakaa bol bata dekh kar samajh soch sun hai hoon hun hu ho hain naam mera meri mere main mai
+pareshan bimaar thaka thakaa bol bata dekh kar samajh soch sun gaya gayi aa ja jaa raha rahi rahe sakta sakti hai hoon hun hu ho hain naam mera meri mere main mai
 """.split()}
 _STOP_DEV = {"ठीक", "यहाँ", "यहां", "अभी", "बिज़ी", "बिजी", "तैयार", "नहीं", "नही", "आप", "हम", "सब", "कल", "आज", "है", "हूँ", "हूं",
              "हैं", "नाम", "मेरा", "मैं", "भी", "बहुत", "कुछ", "घर", "ऑफिस", "खुश", "परेशान", "हाज़िर", "हाजिर"}
@@ -31,6 +31,9 @@ _NAME_DEV = rf"(?P<n1>{_D})(?:\s+(?P<n2>{_D}))?"
 
 # (pattern, may_be_lowercase). Lowercase names are accepted only after an explicit "name" cue, because Hindi and
 # English words such as "ready" or "yahan" follow the other cues.
+# "main X hoon": a lowercase name ("main ananya hoon", common in Hinglish speech-to-text) is accepted only as ONE word that is not a
+# stop word; "main ready hoon", "main aa gaya hoon" and similar stay rejected.
+_MAIN_HOON = re.compile(rf"(?i:\bm(?:ain|ai|ein)\s+){_NAME}(?i:\s+(?:hoon|hun|hu|hoo)\b)")
 _PATTERNS: list[tuple[re.Pattern[str], bool, bool]] = [
     (re.compile(rf"(?i:\bmy name(?:'s|’s| is)\s+){_NAME}"), True, False),
     (re.compile(rf"(?i:\b(?:i am|i'm|i’m|im)\s+){_NAME}"), False, False),
@@ -38,7 +41,7 @@ _PATTERNS: list[tuple[re.Pattern[str], bool, bool]] = [
     (re.compile(rf"(?i:\bmyself\s+){_NAME}"), False, False),
     (re.compile(rf"(?i:\b(?:you can )?call me\s+){_NAME}"), False, False),
     (re.compile(rf"(?i:\bmera naam\s+){_NAME}(?i:\s+hai\b)?"), True, False),
-    (re.compile(rf"(?i:\bm(?:ain|ai|ein)\s+){_NAME}(?i:\s+(?:hoon|hun|hu|hoo)\b)"), False, False),
+    (_MAIN_HOON, True, False),
     (re.compile(rf"(?i:\bmujhe\s+){_NAME}(?i:\s+kehte\s+hain\b)"), True, False),
     (re.compile(rf"मेरा नाम\s+{_NAME_DEV}(?:\s+है)?"), True, True),
     (re.compile(rf"मैं\s+{_NAME_DEV}\s+(?:हूँ|हूं|हु)"), True, True),
@@ -53,6 +56,8 @@ def _is_stop(token: str, dev: bool) -> bool:
 
 def _name_from(m: re.Match[str], lower_ok: bool, dev: bool) -> str | None:
     n1, n2 = m.group("n1"), m.group("n2")
+    if m.re is _MAIN_HOON and not n1[0].isupper() and (n2 or len(n1) < 3):
+        return None
     if not dev and not n1[0].isupper() and not lower_ok:
         return None
     if _is_stop(n1, dev) or len(n1) < 2:

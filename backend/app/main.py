@@ -48,8 +48,21 @@ from .transcription.gnani import LANGUAGES, GnaniProvider
 
 log = logging.getLogger("vinxa")
 
+GNANI_HOST = "api.vachana.ai"
+
+
+def _tcp_reachable(host: str, port: int, timeout: float) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 DEFAULT_SETTINGS = {"mic_device_id": None, "system_device_id": None, "language": "auto", "default_mode": "online",
-                    "speaker_separation": False}
+                    "speaker_separation": False, "mode_recommendation": False, "offline_interim": False,
+                    "offline_word_split": False}
 
 
 class LocalAuthMiddleware:
@@ -192,6 +205,32 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     async def health():
         return {"status": "ok", "contract_version": CONTRACT_VERSION, "backend_instance_id": hub.instance_id}
 
+    def _offline_reason() -> dict | None:
+        if offline_stt is None:
+            return {"code": "OFFLINE_DEPENDENCY_MISSING", "message": "Offline transcription is not available in this build."}
+        problem = offline_stt.unavailable()
+        return {"code": problem[0], "message": problem[1]} if problem else None
+
+    @app.get(f"{api}/mode/recommendation")
+    async def mode_recommendation():
+        """Advice only; never changes the mode. One TCP handshake to the online provider host (no data is sent)
+        and only when the user enabled the suggestion setting."""
+        if not repo.get_settings().get("mode_recommendation"):
+            return {"enabled": False, "recommended": None, "reason": "Mode suggestions are turned off."}
+        off_ok = bool(offline_stt and offline_stt.available)
+        reachable = False
+        if stt is not None:
+            reachable = await asyncio.to_thread(_tcp_reachable, GNANI_HOST, 443, 1.5)
+        if stt is not None and reachable:
+            rec, why = "online", "Online transcription is reachable. It supports Hindi and Hinglish."
+        elif off_ok:
+            why = ("Online transcription is not configured." if stt is None else "Online transcription is not reachable right now.")
+            rec, why = "offline", why + " Offline works without internet (English only)."
+        else:
+            rec, why = None, "Neither mode is ready. Check the connection or set up the offline model."
+        return {"enabled": True, "recommended": rec, "reason": why, "online_configured": stt is not None,
+                "online_reachable": reachable, "offline_available": off_ok}
+
     @app.get(f"{api}/readiness")
     async def readiness():
         issues = []
@@ -202,7 +241,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             issues.append({"code": "NOTES_PROVIDER_NOT_CONFIGURED",
                            "message": "Meeting notes are not configured. Add NOTES_API_KEY and NOTES_MODEL to .env."})
         caps = stt.capabilities if stt else None
-        return {"online_ready": stt is not None, "offline_ready": bool(offline_stt and offline_stt.available), "notes_ready": notes_provider is not None,
+        return {"online_ready": stt is not None, "offline_ready": bool(offline_stt and offline_stt.available),
+                "offline_unavailable_reason": _offline_reason(), "notes_ready": notes_provider is not None,
                 "stt_provider": stt.name if stt else None, "stt_model": stt.model if stt else None,
                 "languages": list(LANGUAGES),
                 "capabilities": {"interim_results": bool(caps and caps.interim_results),
@@ -349,11 +389,12 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     async def regenerate_notes(session_id: str, body: RegenerateNotesRequest):
         """Write the notes again. This sends the transcript text to the notes provider again, so it needs confirmation."""
         s = _require_saved(session_id)
-        if not body.confirmed:
+        offline_session = s.mode == "offline"       # rebuilt on this PC from the saved transcript: no provider, no credits, no request
+        if not body.confirmed and not offline_session:
             raise ApiError(400, "CONFIRMATION_REQUIRED", "Confirm that the transcript may be sent to the notes provider again.")
         if session_id in notes.busy or s.notes_status in ("pending", "generating"):
             raise ApiError(409, "NOTES_BUSY", "Notes are already being generated.")
-        if notes_provider is None:
+        if notes_provider is None and not offline_session:
             raise ApiError(409, "NOTES_PROVIDER_NOT_CONFIGURED", "Notes provider is not configured.")
         notes.enqueue(session_id)
         return {"session_id": session_id, "notes_status": "pending"}

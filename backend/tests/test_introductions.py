@@ -17,6 +17,8 @@ U = "/api/v1/sessions"
     ("Hi, this is Meera speaking", "Meera"),
     ("You can call me Dev", "Dev"),
     ("Main Ananya hoon.", "Ananya"),
+    ("main ananya hoon", "Ananya"),                        # lowercase Hinglish speech-to-text: one non-stop word
+    ("hi sab log main rohan hoon aur design dekhta hoon", "Rohan"),
     ("Hi sab log, main Rohan hoon aur design dekhta hoon", "Rohan"),
     ("Mera naam Rohan hai", "Rohan"),
     ("mera naam rohan hai", "Rohan"),                      # lowercase is accepted only after an explicit "name" cue
@@ -33,7 +35,7 @@ def test_explicit_self_introductions_are_found(text, name):
     "I'm fine, thanks.", "I am Sorry about that", "I'm ready to start", "I'm here", "I'm on Monday's call",
     "I am going to send it", "Priya will send the report", "Hi Rahul, good to see you", "Thanks Priya",
     "This is Rahul, our designer", "This is the plan", "Is my name Rahul?", "Are you Rahul?", "my name is not important",
-    "main theek hoon", "main yahan hoon", "main Busy hoon", "main ready hoon", "main kal bataunga",
+    "main aa gaya hoon", "main kal aa gaya hoon", "main ab hoon", "main sab hoon", "main bhi yahi hoon", "main theek hoon", "main yahan hoon", "main Busy hoon", "main ready hoon", "main kal bataunga",
     "मैं ठीक हूँ", "मैं यहाँ हूँ", "मेरा नाम है", "Rahul said he is Rahul", "we spoke to Priya about it",
 ])
 def test_names_that_are_only_mentioned_or_words_that_are_not_names_are_ignored(text):

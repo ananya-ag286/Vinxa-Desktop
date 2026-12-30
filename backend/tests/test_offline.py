@@ -331,3 +331,169 @@ def test_offline_notes_are_grounded_basic_and_honest_about_owners():
     other = next(a for a in n.action_items if a.evidence_segment_ids == ["g4"])
     assert (other.owner_status, other.owner_key) == ("unassigned", None)
     assert build_offline_notes([]).summary == []
+
+
+# ------------------------------------------------------------------ hybrid mode advice (Phase 2 enhancements)
+def test_readiness_explains_why_offline_is_unavailable(harness, tmp_path):
+    client, *_ = harness(offline=provider(tmp_path, available=False))
+    r = client.get(f"{U}/readiness").json()
+    assert r["offline_ready"] is False and r["offline_unavailable_reason"]["code"] == "OFFLINE_MODEL_MISSING"
+    client2, *_ = harness(db_name="ok.db", offline=provider(tmp_path))
+    assert client2.get(f"{U}/readiness").json()["offline_unavailable_reason"] is None
+
+
+def test_mode_recommendation_is_advice_only_and_off_by_default(harness, tmp_path, monkeypatch):
+    import app.main as m
+    probes = []
+    monkeypatch.setattr(m, "_tcp_reachable", lambda h, p, t: probes.append(h) or True)
+    client, *_ = harness(offline=provider(tmp_path))
+    assert client.get(f"{U}/mode/recommendation").json()["enabled"] is False and probes == []   # no connection unless enabled
+    client.patch(f"{U}/settings", json={"mode_recommendation": True})
+    r = client.get(f"{U}/mode/recommendation").json()
+    assert r["recommended"] == "online" and probes == ["api.vachana.ai"]
+    assert client.get(f"{U}/settings").json()["default_mode"] == "online"               # nothing was changed
+    monkeypatch.setattr(m, "_tcp_reachable", lambda h, p, t: False)
+    r = client.get(f"{U}/mode/recommendation").json()
+    assert r["recommended"] == "offline" and "English" in r["reason"] and r["online_reachable"] is False
+    assert client.get(f"{U}/settings").json()["default_mode"] == "online"
+
+
+def test_mode_recommendation_with_nothing_ready_recommends_nothing(harness, tmp_path, monkeypatch):
+    import app.main as m
+    monkeypatch.setattr(m, "_tcp_reachable", lambda h, p, t: False)
+    client, *_ = harness(offline=provider(tmp_path, available=False))
+    client.patch(f"{U}/settings", json={"mode_recommendation": True})
+    assert client.get(f"{U}/mode/recommendation").json()["recommended"] is None
+
+
+# ------------------------------------------------------------------ better offline notes (rules, not AI)
+def test_offline_notes_speaker_contributions_and_conservative_ownership():
+    n = build_offline_notes([
+        seg(1, "Welcome everyone to the planning meeting for the launch", key="you"),
+        seg(2, "I will send the budget sheet to finance tomorrow morning", key="you"),
+        seg(3, "Maybe I will look at the vendor contract sometime next week", "system", "remote-1"),
+        seg(4, "I will update the roadmap document before the review", "system", "unknown"),
+        seg(5, "Did we decide to use the blue dashboard design for the release?", "system", "remote-1"),
+        seg(6, "If we decided to ship earlier then the schedule would change", "system", "remote-2"),
+        seg(7, "We decided to postpone the launch to the second quarter", "system", "remote-2"),
+        seg(8, "The pricing page needs a clearer comparison table for the plans", "system", "remote-1"),
+    ])
+    assert n.speaker_aware is True
+    assert {c.speaker_key for c in n.speaker_contributions} <= {"you", "remote-1", "remote-2"}
+    assert all(c.evidence_segment_ids and c.text in {s for s in [
+        "Welcome everyone to the planning meeting for the launch", "I will send the budget sheet to finance tomorrow morning",
+        "Maybe I will look at the vendor contract sometime next week", "Did we decide to use the blue dashboard design for the release?",
+        "The pricing page needs a clearer comparison table for the plans", "We decided to postpone the launch to the second quarter",
+        "If we decided to ship earlier then the schedule would change"]} for c in n.speaker_contributions)   # extractive: transcript text only
+    by = {a.evidence_segment_ids[0]: a for a in n.action_items}
+    assert (by["g2"].owner_status, by["g2"].owner_key, by["g2"].due_date_text) == ("speaker", "you", "tomorrow")
+    assert (by["g3"].owner_status, by["g3"].owner_key) == ("needs_confirmation", "remote-1")   # hedged
+    assert (by["g4"].owner_status, by["g4"].owner_key) == ("needs_confirmation", None)         # first person, voice not identified
+    assert [d.evidence_segment_ids for d in n.decisions] == [["g7"]]                           # questions and conditionals are not decisions
+    assert all(a.due_date_text is None for a in n.action_items if a.evidence_segment_ids[0] in ("g4",))
+
+
+def test_offline_notes_for_a_plain_session_keep_the_simple_layout():
+    n = build_offline_notes([seg(1, "I will send the report to the team today", key="you"), seg(2, "Thanks that works for everybody here", "system", "remote")])
+    assert n.speaker_aware is False and n.speaker_contributions == []
+
+
+def test_offline_regenerate_is_local_needs_no_confirmation_and_follows_renames(harness, tmp_path):
+    client, devices, stt, notes, repo = harness(notes=FakeNotesProvider(), offline=provider(tmp_path))
+    sid = start(client).json()["session_id"]
+    speak(devices, "mic")
+    assert wait_for(lambda: len(repo.list_segments(sid)[0]) == 1, timeout=8)
+    client.post(f"{U}/recording/stop", json={"session_id": sid})
+    assert wait_for(lambda: client.get(f"{U}/sessions/{sid}").json()["session"]["notes_status"] == "ready", timeout=8)
+    r = client.post(f"{U}/sessions/{sid}/notes/regenerate", json={"confirmed": False})       # no confirmation or credits for local notes
+    assert r.status_code == 202, r.text
+    assert wait_for(lambda: client.get(f"{U}/sessions/{sid}").json()["session"]["notes_status"] == "ready", timeout=8)
+    assert notes.calls == [] and stt.streams == []                                           # nothing reached a provider
+    assert "rules, not AI" in client.get(f"{U}/sessions/{sid}/export").text
+
+
+# ------------------------------------------------------------------ overload handling
+def test_decoder_backlog_is_reported_as_a_gap_never_dropped_silently(tmp_path):
+    import threading
+    gate = threading.Event()
+
+    class SlowEngine(FakeEngine):
+        def transcribe(self, audio):
+            gate.wait(5)
+            return super().transcribe(audio)
+    got, gaps = [], []
+    async def on_gap(a, b, why):
+        gaps.append((round(a, 1), why))
+    async def go():
+        p = provider(tmp_path, SlowEngine())
+        p.max_backlog = 1
+        s = p.create_stream("mic", "en", lambda r: _add(got, r), lambda f: _add([], f), on_gap=on_gap, min_silence_ms=400)
+        await s.connect()
+        for _ in range(3):                                 # three phrases while the decoder is busy with the first
+            for c in (pcm(0.1, 4000),) * 6 + (pcm(0.1, 0),) * 6:
+                s.feed(c)
+        await asyncio.sleep(0.3)
+        gate.set()
+        await s.finish(5)
+        await asyncio.sleep(0.1)
+        assert p._backlog == 0                               # every reservation was released
+    asyncio.run(go())
+    assert len(got) == 1 and len(gaps) == 2 and all(why == "OFFLINE_BACKLOG" for _, why in gaps)
+
+
+# ------------------------------------------------------------------ optional provisional captions (experimental, off by default)
+async def _talk(s, seconds, value=4000):
+    for _ in range(int(seconds * 10)):
+        assert s.feed(pcm(0.1, value))
+    await asyncio.sleep(0.25)
+
+
+def _run_phrase(tmp_path, interim: bool, backlog: int = 0):
+    got = []
+    async def go():
+        p = provider(tmp_path)
+        p.interim = interim
+        p._backlog = backlog
+        s = p.create_stream("mic", "en", lambda r: _add(got, r), lambda f: _add([], f), min_silence_ms=400)
+        await s.connect()
+        await _talk(s, 2.2)
+        await _talk(s, 2.2)
+        for _ in range(8):
+            s.feed(pcm(0.1, 0))
+        await asyncio.sleep(0.3)
+        await s.finish(5)
+        await asyncio.sleep(0.1)
+    asyncio.run(go())
+    return got
+
+
+def test_provisional_captions_are_off_by_default(tmp_path):
+    got = _run_phrase(tmp_path, interim=False)
+    assert [r.is_final for r in got] == [True]
+
+
+def test_provisional_captions_precede_one_final_and_never_follow_it(tmp_path):
+    got = _run_phrase(tmp_path, interim=True)
+    flags = [r.is_final for r in got]
+    assert flags.count(True) == 1 and flags[-1] is True and flags.count(False) >= 1      # provisional first, the final last
+    assert len({r.result_key for r in got if not r.is_final}) == flags.count(False)       # each provisional has its own key
+
+
+def test_provisional_captions_pause_while_finals_are_waiting(tmp_path):
+    got = _run_phrase(tmp_path, interim=True, backlog=1)
+    assert [r.is_final for r in got] == [True]
+
+
+def test_finals_run_before_queued_provisional_jobs():
+    import threading
+    from app.transcription.local_whisper import PriorityDecoder
+    order, gate = [], threading.Event()
+    d = PriorityDecoder()
+    d.submit(gate.wait, 2)                         # the decoder is busy
+    d.submit(order.append, "interim", priority=1)
+    d.submit(order.append, "final-1")
+    d.submit(order.append, "final-2")
+    gate.set()
+    done = threading.Event()
+    d.submit(done.set, priority=2)
+    assert done.wait(3) and order == ["final-1", "final-2", "interim"]

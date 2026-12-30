@@ -13,13 +13,13 @@ import logging
 import os
 import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
 from typing import Callable
 
 import numpy as np
 
 from ..models import Source
-from .base import ActivityHandler, Capabilities, FailureHandler, GapHandler, ResultHandler, SttFailure, SttResult
+from .base import ActivityHandler, Capabilities, FailureHandler, GapHandler, ResultHandler, SttFailure, SttResult, Word
 from .offline_models import OfflineModels
 
 log = logging.getLogger("vinxa.offline")
@@ -28,7 +28,38 @@ SR = 16000
 MAX_PHRASE_S = 15.0
 DEFAULT_SILENCE_MS = 600
 IDLE_UNLOAD_S = 60.0
+INTERIM_STEP_S = 2.0       # a provisional caption is attempted after this much new speech in the current phrase
+INTERIM_STALE_S = 3.0      # a provisional job that waited longer than this is skipped
+INTERIM_SUSPEND_BACKLOG = 1   # finals waiting for the decoder: provisional captions pause until they are done
+INTERIM_MAX_COST_S = 2.5   # a provisional decode slower than this pauses the next attempt (the CPU is too busy for it)
+MAX_BACKLOG = 20        # phrases waiting for the single decoder (about 25 s of work); beyond this a phrase is reported as a gap, never lost silently
 FEED_QUEUE = 80          # about 8 s of 100 ms chunks; feed() returns False when full (the orchestrator reports it)
+
+
+class PriorityDecoder:
+    """ONE worker thread running decode jobs. Final-caption jobs (priority 0) always run before provisional ones (priority 1);
+    a final is never dropped or reordered behind a provisional job."""
+
+    def __init__(self) -> None:
+        self._q: queue.PriorityQueue = queue.PriorityQueue()
+        self._n = 0
+        self._lock = threading.Lock()
+        self._t = threading.Thread(target=self._run, name="offline-decode", daemon=True)
+        self._t.start()
+
+    def submit(self, fn, *args, priority: int = 0) -> None:
+        with self._lock:
+            self._n += 1
+            n = self._n
+        self._q.put((priority, n, fn, args))
+
+    def _run(self) -> None:
+        while True:
+            _, _, fn, args = self._q.get()
+            try:
+                fn(*args)
+            except Exception:  # noqa: BLE001  (jobs handle their own errors)
+                log.exception("offline decode job crashed")
 
 
 class VadLike:
@@ -79,12 +110,24 @@ class WhisperEngine:
                                      without_timestamps=True, no_speech_threshold=0.6, vad_filter=False)
         return " ".join(s.text.strip() for s in segs).strip()
 
+    def transcribe_words(self, audio: np.ndarray) -> tuple[str, list[tuple[str, float, float]]]:
+        """Text plus Whisper word times (seconds from the start of `audio`). Used only by the experimental word-level attribution."""
+        segs, _ = self._m.transcribe(audio, language="en", beam_size=1, best_of=1, temperature=0.0, condition_on_previous_text=False,
+                                     word_timestamps=True, no_speech_threshold=0.6, vad_filter=False)
+        text, words = [], []
+        for sg in segs:
+            text.append(sg.text.strip())
+            for w in sg.words or []:
+                words.append((w.word, float(w.start), float(w.end)))
+        return " ".join(text).strip(), words
+
 
 class LocalStream:
     def __init__(self, provider: "LocalWhisperProvider", source: Source, on_result: ResultHandler, on_failure: FailureHandler,
-                 on_activity: ActivityHandler | None, request_id: str | None, silence_ms: int) -> None:
+                 on_activity: ActivityHandler | None, request_id: str | None, silence_ms: int, on_gap=None) -> None:
         self.p, self.source, self.on_result, self.on_failure, self.on_activity = provider, source, on_result, on_failure, on_activity
         self.request_id = request_id or source
+        self.on_gap = on_gap
         self.silence_s = silence_ms / 1000
         self._q: queue.Queue = queue.Queue(maxsize=FEED_QUEUE)
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -95,6 +138,10 @@ class LocalStream:
         self._cv = threading.Condition()
         self._n = 0
         self._held = False
+        self._phrase_idx = 0               # increments when a phrase completes; provisional results of older phrases are discarded
+        self._interim_busy = False
+        self._interim_n = 0
+        self._interim_cost = 0.0
 
     # ---- SttStream
     async def connect(self) -> None:
@@ -156,13 +203,31 @@ class LocalStream:
         try:
             vad = self.p.vad_factory(self.silence_s)
             was = False
+            keep: list[np.ndarray] = []       # audio since the last completed phrase (only used for provisional captions)
+            keep_start, keep_n, last_try, spoke = 0, 0, 0, False
+            pos = 0
             while True:
                 chunk = self._q.get()
                 if chunk is None:
                     break
                 x = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0
-                for start, samples in vad.accept(x):
+                if self.p.interim:
+                    if not keep:
+                        keep_start = pos
+                    keep.append(x)
+                    keep_n += len(x)
+                pos += len(x)
+                done = vad.accept(x)
+                for start, samples in done:
+                    self._phrase_idx += 1
                     self._submit(start, samples)
+                if self.p.interim:
+                    spoke = spoke or vad.speaking
+                    if done or (not spoke and keep_n > int(1.0 * SR)):
+                        keep, keep_n, last_try, spoke = [], 0, 0, False   # phrase finished (or only silence so far)
+                    elif spoke and keep_n - last_try >= int(INTERIM_STEP_S * SR):
+                        last_try = keep_n
+                        self._submit_interim(keep_start, np.concatenate(keep)[-int(MAX_PHRASE_S * SR):])
                 if vad.speaking != was:
                     was = vad.speaking
                     if was:
@@ -177,25 +242,61 @@ class LocalStream:
     def _submit(self, start: int, samples: np.ndarray) -> None:
         if len(samples) < int(0.3 * SR) or self._aborted:
             return
+        if not self.p.reserve_decode():
+            # The decoder cannot keep up. The phrase is not decoded, and the transcript says so (recording.gap) instead of hiding it.
+            if self.on_gap is not None and not self._aborted:
+                self._post(self.on_gap(start / SR, (start + len(samples)) / SR, "OFFLINE_BACKLOG"))
+            return
         with self._cv:
             self._pending += 1
         self._activity("transcribing")
         self.p.executor.submit(self._decode, start, samples)
 
+    def _submit_interim(self, start: int, samples: np.ndarray) -> None:
+        """Optional provisional caption of the phrase in progress. Never competes with finals: it is skipped while a previous
+        one is outstanding, while finals are waiting for the decoder, or after a slow one."""
+        if (self._aborted or self._interim_busy or self.p.backlog() >= INTERIM_SUSPEND_BACKLOG
+                or self._interim_cost > INTERIM_MAX_COST_S):
+            if self._interim_cost > INTERIM_MAX_COST_S and not self._interim_busy:
+                self._interim_cost *= 0.5                          # recover gradually when the CPU frees up
+            return
+        self._interim_busy = True
+        self.p.executor.submit(self._decode_interim, start, samples, self._phrase_idx, time.monotonic(), priority=1)
+
+    def _decode_interim(self, start: int, samples: np.ndarray, idx: int, queued: float) -> None:
+        try:
+            t0 = time.monotonic()
+            if self._aborted or t0 - queued > INTERIM_STALE_S or idx != self._phrase_idx or self.p.backlog() >= INTERIM_SUSPEND_BACKLOG:
+                return                                              # stale: the phrase moved on, or finals need the decoder
+            text, _ = self.p.engine_transcribe(samples, False)
+            self._interim_cost = time.monotonic() - t0
+            if text and not self._aborted and idx == self._phrase_idx:
+                self._interim_n += 1
+                t_s = start / SR
+                self._post(self.on_result(SttResult(is_final=False, text=text, start_s=t_s, end_s=t_s + len(samples) / SR,
+                                                    result_key=f"{self.request_id}-i{self._interim_n}", language="en")))
+        except Exception:  # noqa: BLE001
+            log.exception("provisional caption failed")             # provisional only: never ends the recording
+        finally:
+            self._interim_busy = False
+
     def _decode(self, start: int, samples: np.ndarray) -> None:
         try:
             if self._aborted:
                 return
-            text = self.p.engine_transcribe(samples)
+            text, words = self.p.engine_transcribe(samples, self.p.word_timestamps and self.source == "system")
             if text and not self._aborted:
                 self._n += 1
-                res = SttResult(is_final=True, text=text, start_s=start / SR, end_s=(start + len(samples)) / SR,
-                                result_key=f"{self.request_id}-{self._n}", language="en")
+                t0 = start / SR
+                res = SttResult(is_final=True, text=text, start_s=t0, end_s=(start + len(samples)) / SR,
+                                result_key=f"{self.request_id}-{self._n}", language="en",
+                                words=tuple(Word(t, t0 + a, t0 + b) for t, a, b in words))
                 self._post(self.on_result(res))
         except Exception as exc:  # noqa: BLE001
             log.exception("offline transcription failed")
             self._fail("OFFLINE_ENGINE_ERROR", f"Offline transcription failed ({type(exc).__name__}).")
         finally:
+            self.p.release_decode()
             self._activity("idle")
             with self._cv:
                 self._pending -= 1
@@ -220,11 +321,15 @@ class LocalWhisperProvider:
         self._engine_factory = engine_factory
         self.vad_factory = vad_factory or (lambda silence_s: SherpaVad(models.vad_path, silence_s))
         self._dependency_check = dependency_check
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="offline-decode")   # ONE shared model, serial decode
+        self.executor = PriorityDecoder()   # ONE shared model, serial decode; finals before provisional captions
         self._engine = None
         self._refs = 0
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
+        self.max_backlog = MAX_BACKLOG
+        self.interim = False               # experimental provisional captions; set per session, off by default
+        self.word_timestamps = False       # experimental word-level attribution (remote stream only); set per session
+        self._backlog = 0
 
     # ---- availability
     def dependency_installed(self) -> bool:
@@ -242,6 +347,21 @@ class LocalWhisperProvider:
     @property
     def available(self) -> bool:
         return self.unavailable() is None
+
+    def backlog(self) -> int:
+        with self._lock:
+            return self._backlog
+
+    def reserve_decode(self) -> bool:
+        with self._lock:
+            if self._backlog >= self.max_backlog:
+                return False
+            self._backlog += 1
+            return True
+
+    def release_decode(self) -> None:
+        with self._lock:
+            self._backlog = max(0, self._backlog - 1)
 
     def in_use(self) -> bool:
         return self._refs > 0
@@ -273,13 +393,15 @@ class LocalWhisperProvider:
             if self._refs == 0:
                 self._engine = None
 
-    def engine_transcribe(self, audio: np.ndarray) -> str:
+    def engine_transcribe(self, audio: np.ndarray, words: bool = False) -> tuple[str, list[tuple[str, float, float]]]:
         eng = self._engine
         if eng is None:
             raise RuntimeError("offline engine is not loaded")
-        return eng.transcribe(audio)
+        if words and hasattr(eng, "transcribe_words"):
+            return eng.transcribe_words(audio)
+        return eng.transcribe(audio), []
 
     def create_stream(self, source: Source, language: str, on_result: ResultHandler, on_failure: FailureHandler,
                       on_activity: ActivityHandler | None = None, on_gap: GapHandler | None = None, request_id: str | None = None,
                       min_silence_ms: int | None = None) -> LocalStream:
-        return LocalStream(self, source, on_result, on_failure, on_activity, request_id, min_silence_ms or DEFAULT_SILENCE_MS)
+        return LocalStream(self, source, on_result, on_failure, on_activity, request_id, min_silence_ms or DEFAULT_SILENCE_MS, on_gap)

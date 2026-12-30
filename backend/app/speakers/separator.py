@@ -20,7 +20,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -53,12 +53,27 @@ def remote_label(n: int) -> str:
     return f"Remote {n}"
 
 
+SPLIT_MIN_WINDOWS = 2          # consistent windows required on each side of a change
+SPLIT_MARGIN = 0.05            # a window only counts when it is clearly closer to one of the two voices
+
+
+@dataclass(frozen=True)
+class SplitPlan:
+    """Reliable evidence that one phrase holds exactly one change of voice (experimental word-level attribution)."""
+    switch_ms: int                 # estimated session time of the change (the caller snaps it to a word boundary)
+    first_key: str
+    first_label: str
+    second_key: str
+    second_label: str
+
+
 @dataclass(frozen=True)
 class LabelResult:
     key: str
     label: str
     speaker_change: bool = False   # the phrase's audio clearly holds two voices (text is not split)
     failed: bool = False           # speaker processing is unavailable: caller shows the plain label
+    split: "SplitPlan | None" = None   # only when word-level split is enabled and the evidence is reliable
 
 
 @dataclass
@@ -98,6 +113,7 @@ class SessionSpeakers:
         self._first_ms: dict[str, int] = {}  # speaker key -> first phrase start
         self.failed = False
         self.closed = False
+        self.word_split = False            # experimental; set by the orchestrator for offline sessions that enabled it
         self.stats = _Stats()
         self.on_labelled = on_labelled
         self._worker = threading.Thread(target=self._run, name="vinxa-speakers", daemon=True)
@@ -233,6 +249,7 @@ class SessionSpeakers:
         dur = (e - s) / SR
         tol = int(0.05 * SR)
         W = [v for a, b, v in self._windows if a >= s - tol and b <= e + tol]
+        times = [(a, b) for a, b, v in self._windows if a >= s - tol and b <= e + tol]
         last_end = max((b for a, b, _ in self._windows if a >= s - tol and b <= e + tol), default=None)
         if dur >= self.p.min_embed_s and (last_end is None or e - last_end > int(0.25 * SR)):
             x = self._read(max(s, e - int(WINDOW_S * SR)), e)  # tail not covered by a window yet
@@ -240,17 +257,55 @@ class SessionSpeakers:
                 W.append(self._embed(x))
         units = units_for(np.stack(W), dur, self.p.split_tau) if (W and dur >= self.p.min_embed_s) else []
         label: int | None = None
+        clusters: list[int | None] = []
         for k, (emb, d) in enumerate(units):
             c = self._tracker.assign(emb, d)
+            clusters.append(c)
             if len(self._units) < MAX_UNITS:
                 self._units.append(_Unit(emb, d, segment_id, first=(k == 0), cluster=c))
             if label is None:
                 label = c
         res = self._result(label, len(units) > 1, start_ms)
+        if self.word_split and len(units) == 2 and len(times) >= 2 * SPLIT_MIN_WINDOWS:   # a tail embedding (no time) is not used
+            plan = self._split_plan(np.stack(W[:len(times)]), times, units, clusters, start_ms)
+            if plan is not None:
+                res = replace(res, split=plan)
         self.stats.labels += 1
         if len(self.stats.label_ms) < 5000:
             self.stats.label_ms.append((time.perf_counter() - t_req) * 1000)
         fut.set_result(res)
+
+    def _split_plan(self, W: np.ndarray, times: list[tuple[int, int]], units: list, clusters: list[int | None],
+                    start_ms: int) -> "SplitPlan | None":
+        """One change of voice, or None. Only a clean A...A B...B window sequence counts (at most one stray window,
+        at least SPLIT_MIN_WINDOWS on each side); anything else keeps the phrase-level "mixed" flag."""
+        if clusters[0] is None or clusters[1] is None or clusters[0] == clusters[1]:
+            return None
+        s0 = W @ units[0][0]
+        s1 = W @ units[1][0]
+        lab = [(-1 if abs(a - b) < SPLIT_MARGIN else (0 if a > b else 1)) for a, b in zip(s0, s1)]
+        n = len(lab)
+        best: tuple[int, int, int] | None = None   # (mismatches, k, first_unit)
+        for first in (0, 1):
+            for k in range(SPLIT_MIN_WINDOWS, n - SPLIT_MIN_WINDOWS + 1):
+                bad = sum(1 for j in range(n) if lab[j] != (first if j < k else 1 - first))
+                if best is None or bad < best[0]:
+                    best = (bad, k, first)
+        if best is None or best[0] > 1:
+            return None
+        _, k, first = best
+        left = [x for x in lab[:k] if x >= 0]
+        right = [x for x in lab[k:] if x >= 0]
+        if left.count(first) < SPLIT_MIN_WINDOWS or right.count(1 - first) < SPLIT_MIN_WINDOWS:
+            return None
+        a_prev, b_prev = times[k - 1]
+        a_next, b_next = times[k]
+        switch_ms = int(((a_prev + b_prev) / 2 + (a_next + b_next) / 2) / 2 * 1000 / SR)
+        first_res = self._result(clusters[first], False, start_ms)
+        second_res = self._result(clusters[1 - first], False, start_ms)
+        if first_res.key == second_res.key:
+            return None
+        return SplitPlan(switch_ms, first_res.key, first_res.label, second_res.key, second_res.label)
 
     def _result(self, cluster: int | None, change: bool, start_ms: int) -> LabelResult:
         if cluster is None:

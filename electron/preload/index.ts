@@ -47,6 +47,7 @@ const bridge: VinxaBridge = {
   reassignSegment: (id, segmentId, key) => call(IPC.reassignSegment, id, segmentId, key),
   undoSpeakerEdit: (id) => call(IPC.undoSpeakerEdit, id),
   getOfflineInfo: () => call(IPC.getOfflineInfo),
+  getModeRecommendation: () => call(IPC.getModeRecommendation),
   downloadOfflineModel: (bytes) => call(IPC.downloadOfflineModel, bytes),
   cancelOfflineModelDownload: () => call(IPC.cancelOfflineModelDownload),
   importOfflineModel: () => call(IPC.importOfflineModel),
