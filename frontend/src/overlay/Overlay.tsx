@@ -1,5 +1,6 @@
-import { ArrowLeftRight, ChevronsUpDown, CircleStop, EyeOff, GripHorizontal, LayoutDashboard, Minus, Pause, Play } from "lucide-react";
+import { ArrowLeftRight, ChevronsUpDown, CircleStop, Eye, EyeOff, GripHorizontal, LayoutDashboard, Minus, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { NamesIndicator } from "../components/NamesIndicator";
 import { RecordingIndicator } from "../components/status";
 import { cx } from "../components/ui";
 import { bridge, call, errorMessage, getBridge } from "../lib/bridge";
@@ -66,6 +67,11 @@ export function Overlay() {
         <span className={cx("text-[11.5px]", status === "reconnecting" || status === "restarting-audio" ? "text-[#f2b45a]" : "text-[#8a8a92]")}
           aria-live="polite">{STATUS_LABEL[status]}</span>
         {live.replay && <span className="text-[11px] text-[#f2b45a]">Replay</span>}
+        {live.names && ["starting", "active", "suspended"].includes(live.names.state) && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-[#9ec5fe]" title="Reading participant names from the window you chose. Controls are below." data-testid="names-badge">
+            <Eye size={12} aria-hidden /> Reading names
+          </span>
+        )}
         {live.session && (<span className="truncate text-[11px] text-[#8a8a92]" title={`${live.session.mode === "offline" ? "Offline" : "Online"} · ${live.session.stt_provider}`}>
           {live.session.mode === "offline" ? "Offline · English" : `Online · ${live.session.stt_provider}`}</span>)}
         <div className="ml-auto flex items-center gap-0.5">
@@ -85,6 +91,9 @@ export function Overlay() {
           <OverlayButton label="Hide captions (keeps recording)" onClick={act(() => call(bridge().hideCaptions()))}><EyeOff size={14} /></OverlayButton>
         </div>
       </div>
+      {live.names && live.names.state !== "off" && !collapsed && (
+        <div className="border-b border-night-line px-3 py-1"><NamesIndicator names={live.names} compact dark /></div>
+      )}
       {live.speakerNotice && !collapsed && (
         <p className="shrink-0 border-b border-night-line px-4 py-1 text-[11.5px] text-[#f2b45a]" role="status">
           Speaker names are unavailable; showing Remote. {live.speakerNotice.message}

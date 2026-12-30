@@ -124,6 +124,23 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (session_id, segment_id, name_key)
     );
     """,
+    # v5 (Phase 3.1): optional meeting-name analysis. Only the user's separate consent and the aggregated suggestions
+    # (speaker key, candidate name, counts) are stored: never screenshots, caption text or window contents.
+    """
+    ALTER TABLE sessions ADD COLUMN name_analysis INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN names_consent_version TEXT;
+    ALTER TABLE sessions ADD COLUMN names_consent_at TEXT;
+    CREATE TABLE name_suggestions (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        speaker_key TEXT NOT NULL,
+        name_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, speaker_key, name_key)
+    );
+    """,
 ]
 
 
@@ -197,16 +214,19 @@ class Repository:
     def create_session(self, *, title: str, mode: str, language: str, consent_version: str, consent_at: str,
                        mic_device_id: str, mic_name: str, system_device_id: str, system_name: str,
                        stt_provider: str, notes_provider: str | None, speaker_separation: bool = False,
-                       speaker_consent_version: str | None = None, speaker_consent_at: str | None = None) -> str:
+                       speaker_consent_version: str | None = None, speaker_consent_at: str | None = None,
+                       name_analysis: bool = False, names_consent_version: str | None = None,
+                       names_consent_at: str | None = None) -> str:
         session_id = str(uuid.uuid4())
         self._tx([(
             """INSERT INTO sessions (id, title, mode, language, created_at, status, notes_status,
                    consent_version, consent_at, mic_device_id, mic_name, system_device_id, system_name,
-                   stt_provider, notes_provider, speaker_separation, speaker_consent_version, speaker_consent_at)
-               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   stt_provider, notes_provider, speaker_separation, speaker_consent_version, speaker_consent_at,
+                   name_analysis, names_consent_version, names_consent_at)
+               VALUES (?, ?, ?, ?, ?, 'recording', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (session_id, title, mode, language, utc_now(), consent_version, consent_at, mic_device_id,
              mic_name, system_device_id, system_name, stt_provider, notes_provider, int(speaker_separation),
-             speaker_consent_version, speaker_consent_at),
+             speaker_consent_version, speaker_consent_at, int(name_analysis), names_consent_version, names_consent_at),
         )])
         return session_id
 
@@ -232,7 +252,7 @@ class Repository:
             partial_reason=row["partial_reason"], mic_name=row["mic_name"], system_name=row["system_name"],
             stt_provider=row["stt_provider"], notes_provider=row["notes_provider"],
             segment_count=row["segment_count"], speaker_separation=bool(row["speaker_separation"]),
-            speaker_consent_version=row["speaker_consent_version"],
+            speaker_consent_version=row["speaker_consent_version"], name_analysis=bool(row["name_analysis"]),
         )
 
     _SESSION_SELECT = """SELECT s.*, (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count
@@ -590,6 +610,33 @@ class Repository:
             self.mark_notes_review(session_id, "A speaker change was undone after these notes were written. Check owners and attributions.")
         return edit["summary"]
 
+    def undo_speaker_rename(self, session_id: str) -> str:
+        """Undo the latest speaker RENAME while the session is still recording. Unlike the saved-session undo this never
+        recreates or deletes speaker rows or reverts line assignments (speakers keep appearing while recording): it only puts
+        the previous name back on the speakers that were renamed and refreshes the text of their lines."""
+        with self._lock:
+            edit = self._conn.execute("SELECT id, summary, payload FROM speaker_edits WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                                      (session_id,)).fetchone()
+            if edit is None:
+                raise ApiError(404, "NOTHING_TO_UNDO", "There is no speaker change to undo.")
+            if not edit["summary"].startswith(("Renamed ", "Removed the name")):
+                raise ApiError(409, "UNDO_AFTER_RECORDING", "Only a name change can be undone while recording. Stop the recording first.")
+            snap = json.loads(edit["payload"])
+            current = {r["speaker_key"]: r for r in self._speaker_rows(session_id)}
+            statements: list[tuple[str, tuple[Any, ...]]] = []
+            for r in snap["speakers"]:
+                cur = current.get(r["speaker_key"])
+                if cur is None or (cur["display_name"], cur["name_confirmed"]) == (r["display_name"], r["name_confirmed"]):
+                    continue
+                shown = r["display_name"] if r["name_confirmed"] and r["display_name"] else cur["label"]
+                statements.append(("UPDATE session_speakers SET display_name = ?, name_confirmed = ? WHERE session_id = ? AND speaker_key = ?",
+                                   (r["display_name"], r["name_confirmed"], session_id, r["speaker_key"])))
+                statements.append(("UPDATE segments SET speaker = ? WHERE session_id = ? AND speaker_key = ?",
+                                   (shown, session_id, r["speaker_key"])))
+            statements.append(("DELETE FROM speaker_edits WHERE id = ?", (edit["id"],)))
+            self._tx(statements)
+        return edit["summary"]
+
     def prune_speakers(self, session_id: str) -> None:
         """Drop speaker rows no segment uses any more, unless the user named them."""
         self._tx([("""DELETE FROM session_speakers WHERE session_id = ? AND name_confirmed = 0 AND speaker_key NOT IN
@@ -668,7 +715,28 @@ class Repository:
         return {(r["segment_id"], r["name_key"]) for r in rows}
     def dismiss_suggestion(self, session_id: str, segment_id: str, name_key: str) -> None:
         self._tx([("INSERT OR IGNORE INTO speaker_suggestion_dismissals (session_id, segment_id, name_key, created_at) VALUES (?, ?, ?, ?)",
-                   (session_id, segment_id, name_key, utc_now()))])    # ---- search index ----
+                   (session_id, segment_id, name_key, utc_now()))])    # ---- meeting-name suggestions (Phase 3.1): aggregates only ----
+    def replace_name_suggestions(self, session_id: str, rows: list[dict]) -> None:
+        """Make `rows` the current meeting-window suggestions of the session. Each row: speaker_key, name_key, name, status,
+        evidence (a small dict of counts). Nothing else about the meeting window is ever stored."""
+        now = utc_now()
+        statements: list[tuple[str, tuple[Any, ...]]] = [("DELETE FROM name_suggestions WHERE session_id = ?", (session_id,))]
+        for r in rows:
+            statements.append(("""INSERT OR REPLACE INTO name_suggestions (session_id, speaker_key, name_key, name, status, evidence_json, updated_at)
+                                  VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                               (session_id, r["speaker_key"], r["name_key"], r["name"], r["status"], json.dumps(r["evidence"]), now)))
+        self._tx(statements)
+
+    def list_name_suggestions(self, session_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM name_suggestions WHERE session_id = ? ORDER BY speaker_key, name_key", (session_id,)).fetchall()
+        return [{"speaker_key": r["speaker_key"], "name_key": r["name_key"], "name": r["name"], "status": r["status"],
+                 "evidence": json.loads(r["evidence_json"])} for r in rows]
+
+    def delete_name_suggestions(self, session_id: str) -> None:
+        self._tx([("DELETE FROM name_suggestions WHERE session_id = ?", (session_id,))])
+
+    # ---- search index ----
     def rebuild_search(self, session_id: str) -> None:
         session = self.get_session(session_id)
         if session is None:

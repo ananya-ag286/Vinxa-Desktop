@@ -1,13 +1,13 @@
 // Electron main: single instance, secure windows, backend child, IPC, tray, global shortcuts, quit flow.
 import {
-  app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, protocol, session, shell, Tray,
+  app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, protocol, session, shell, Tray,
   type IpcMainInvokeEvent,
 } from "electron";
 import { writeFile } from "node:fs/promises";
 import { join, normalize, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  IPC, SPEAKER_NOTICE_VERSION, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
+  IPC, NAME_NOTICE_VERSION, SPEAKER_NOTICE_VERSION, type AppStatus, type EventEnvelope, type IpcResult, type MainPush, type RecordingState, type Session,
   type ShortcutStatus, type Snapshot, type CachedDevices, type DeviceList, type Latency,
 } from "../shared/contract";
 import { Backend, BackendError } from "./backend";
@@ -509,6 +509,17 @@ function registerIpc() {
     return null;
   });
   handle(IPC.getOfflineInfo, () => backend.request("GET", "/offline"));
+  // Meeting-name analysis (optional, separate consent). Window titles are listed only on request, never logged or stored here;
+  // thumbnails are not requested, so no window pixels are captured while listing.
+  handle(IPC.listMeetingWindows, async () => {
+    const own = new Set(allWindows().map((w) => w.getMediaSourceId()));
+    const sources = await desktopCapturer.getSources({ types: ["window"], thumbnailSize: { width: 0, height: 0 }, fetchWindowIcons: false });
+    return sources.filter((s) => !own.has(s.id) && s.name.trim() && /^[A-Za-z0-9:_\-.]{1,120}$/.test(s.id))
+      .slice(0, 50).map((s) => ({ id: s.id, title: s.name.replace(/\s+/g, " ").trim().slice(0, 200) }));
+  });
+  handle(IPC.getNamesStatus, () => backend.request("GET", "/recording/names"));
+  handle(IPC.stopNames, () => backend.request("POST", "/recording/names/stop", {}));
+  handle(IPC.revokeNames, () => backend.request("POST", "/recording/names/revoke", {}));
   handle(IPC.getModeRecommendation, () => backend.request("GET", "/mode/recommendation"));
   handle(IPC.downloadOfflineModel, (bytes) =>
     backend.request("POST", "/offline/model/download", { confirmed: true, expected_bytes: v.modelBytes(bytes) }));
@@ -556,12 +567,15 @@ function registerIpc() {
     const receipt = await backend.request<{ receipt_id: string }>("POST", "/consent", {
       accepted: true, notice_version: "1", mode: req.mode ?? "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       ...(req.speaker_separation ? { speaker_separation: true, speaker_notice_version: SPEAKER_NOTICE_VERSION } : {}),
+      // The separate meeting-name consent: only when the user ticked it AND chose one window (validated above).
+      ...(req.name_analysis && req.speaker_separation ? { name_analysis: true, name_notice_version: NAME_NOTICE_VERSION } : {}),
     });
     captionsWanted = true;
     const tStart = performance.now();
     const res = await backend.request<{ session_id: string; state: RecordingState }>("POST", "/recording/start", {
       receipt_id: receipt.receipt_id, mode: req.mode ?? "online", mic_device_id: req.mic_device_id, system_device_id: req.system_device_id,
       language: req.language, ...(req.title ? { title: req.title } : {}),
+      ...(req.name_analysis && req.speaker_separation && req.name_window ? { name_window: req.name_window } : {}),
     });
     record(latency.start_ms, performance.now() - tStart);
     console.log(`[latency] consent confirmed->recording: ${Math.round(performance.now() - tStart)} ms`);

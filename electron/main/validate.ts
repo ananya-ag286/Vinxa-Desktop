@@ -57,6 +57,14 @@ export function modelBytes(v: unknown): number {
   if (typeof v !== "number" || !Number.isInteger(v) || v <= 0 || v > 10_000_000_000) throw new InvalidInput("Invalid size.");
   return v;
 }
+/** The one window chosen for name analysis: an opaque id (letters, digits and : _ - . only) and a display title. */
+export function meetingWindow(v: unknown): { id: string; title: string } {
+  if (!v || typeof v !== "object") throw new InvalidInput("Choose the meeting window first.");
+  const o = v as Record<string, unknown>;
+  if (typeof o.id !== "string" || !/^[A-Za-z0-9:_\-.]{1,120}$/.test(o.id)) throw new InvalidInput("Invalid window.");
+  const title = typeof o.title === "string" ? o.title.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+  return { id: o.id, title };
+}
 export function startRequest(v: unknown): StartRequest {
   if (!v || typeof v !== "object") throw new InvalidInput("Invalid request.");
   const o = v as Record<string, unknown>;
@@ -64,6 +72,7 @@ export function startRequest(v: unknown): StartRequest {
   return {
     mic_device_id: deviceId(o.mic_device_id), system_device_id: deviceId(o.system_device_id), language: language(o.language), title,
     speaker_separation: o.speaker_separation === true,
+    ...(o.name_analysis === true ? { name_analysis: true, name_window: meetingWindow(o.name_window) } : {}),
     mode: o.mode === "offline" ? "offline" : "online",
   };
 }

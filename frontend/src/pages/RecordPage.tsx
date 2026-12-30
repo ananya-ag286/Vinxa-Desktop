@@ -1,8 +1,10 @@
 import { Activity, Captions, CircleStop, FileText, Mic, Pause, Play, RotateCcw, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  LANGUAGE_LABELS, type Language, type Mode, type Readiness, type SessionListItem, type Settings,
+  LANGUAGE_LABELS, type Language, type MeetingWindow, type Mode, type Readiness, type SessionListItem, type Settings,
 } from "../../../electron/shared/contract";
+import { NamesIndicator } from "../components/NamesIndicator";
+import { SpeakersPanel } from "../components/SpeakersPanel";
 import { ConsentDialog } from "../components/ConsentDialog";
 import { ModeNotice } from "../components/ModeNotice";
 import { ModeSelect } from "../components/ModeSelect";
@@ -86,13 +88,14 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
   const sysDevice = list.find((d) => d.id === system);
   const canStart = !!(mode === "offline" ? readiness?.offline_ready : readiness?.online_ready) && !!micDevice && !!sysDevice && live.state === "idle";
 
-  const confirmStart = async (speakerSeparation: boolean) => {
+  const confirmStart = async (speakerSeparation: boolean, nameWindow?: MeetingWindow | null) => {
     setStarting(true);
     setStartError(null);
     try {
       await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system }));
       await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language: mode === "offline" ? "en" : language, title: title.trim() || undefined, ...(mode === "offline" ? { mode: "offline" as const } : {}),
-        ...(speakerSeparation ? { speaker_separation: true } : {}) }));
+        ...(speakerSeparation ? { speaker_separation: true } : {}),
+        ...(speakerSeparation && nameWindow ? { name_analysis: true, name_window: nameWindow } : {}) }));
       setConsentOpen(false);
       setTitle("");
     } catch (e) {
@@ -259,6 +262,7 @@ export function RecordPage({ openSession }: { openSession: (id: string) => void 
           mode,
           notesProvider: readiness?.notes_provider ?? null,
           speakerOffered: settings?.speaker_separation === true,
+          nameOffered: readiness?.name_analysis?.available === true,
         }}
       />
     </div>
@@ -366,6 +370,7 @@ function LiveSessionCard({ busy, devices, onPause, onResume, onStop, onCaptions,
         </div>
       )}
 
+      {live.names && live.names.state !== "off" && <div className="border-b border-line px-5 py-2"><NamesIndicator names={live.names} /></div>}
       <div ref={listRef} className="selectable relative flex-1 overflow-y-auto px-5 py-4"
         onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}
         aria-live="polite" aria-label="Live transcript">
@@ -387,6 +392,11 @@ function LiveSessionCard({ busy, devices, onPause, onResume, onStop, onCaptions,
           </div>
         )}
       </div>
+      {live.session?.speaker_separation && (live.state === "recording" || live.state === "paused") && (
+        <div className="border-t border-line p-3">
+          <SpeakersPanel sessionId={live.session.id} live refreshKey={live.suggestionTick} reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />
+        </div>
+      )}
       <div className="border-t border-line px-5 py-2.5 text-[12px] text-muted">
         Active {clock(live.activeMs)} · {lines.length} {lines.length === 1 ? "line" : "lines"} saved as you go
       </div>

@@ -1,7 +1,7 @@
 // Pure reducer for the live recording view (dashboard + overlay). Applies backend events in order,
 // dedupes finals by segment id, keeps them sorted by start time, and tracks per-source speech activity.
 import type {
-  Activity, AudioDiagnostics, EventEnvelope, Interim, RecordingState, RecoveryStatus, Segment, Session, Snapshot, Source,
+  Activity, AudioDiagnostics, EventEnvelope, Interim, NamesStatus, RecordingState, RecoveryStatus, Segment, Session, Snapshot, Source,
 } from "../../../electron/shared/contract";
 
 export interface LiveState {
@@ -23,6 +23,10 @@ export interface LiveState {
   recovery: { status: RecoveryStatus; message: string | null } | null;
   /** Experimental speaker identification fell back to plain Remote labels for this session. */
   speakerNotice: { sessionId: string; message: string } | null;
+  /** State of the optional meeting-name reader for the active session (drives the persistent indicator). */
+  names: NamesStatus | null;
+  /** Bumped when speaker names or name suggestions change, so open panels reload. */
+  suggestionTick: number;
 }
 
 export const initialLive: LiveState = {
@@ -43,6 +47,8 @@ export const initialLive: LiveState = {
   diagnostics: null,
   recovery: null,
   speakerNotice: null,
+  names: null,
+  suggestionTick: 0,
 };
 
 export type LiveAction =
@@ -116,6 +122,8 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
         error: (p.error as Snapshot["error"]) ?? null,
         finals: newSession ? [] : s.finals,
         diagnostics: newSession || state === "idle" ? null : s.diagnostics,
+        names: newSession || state === "idle" ? null : s.names,        // nothing about the meeting window outlives the recording
+        suggestionTick: newSession ? 0 : s.suggestionTick,
         recovery: newSession || state === "idle" ? null : s.recovery,
         // The notice can arrive just before the state event that announces its session.
         speakerNotice: s.speakerNotice && session && s.speakerNotice.sessionId === session.id ? s.speakerNotice : null,
@@ -171,6 +179,21 @@ function applyEvent(s: LiveState, ev: EventEnvelope): LiveState {
       finals[idx] = { ...finals[idx]!, text: String(p.text ?? finals[idx]!.text), end_ms: Number(p.end_ms) || finals[idx]!.end_ms,
         speaker: String(p.speaker ?? finals[idx]!.speaker), speaker_key: String(p.speaker_key ?? ""), speaker_change: false };
       return { ...base, finals: insertFinal(finals, added) };
+    }
+    case "names.status":
+      if (ev.session_id !== s.session?.id) return base;
+      return { ...base, names: p as unknown as NamesStatus };
+    case "speaker.suggestions":
+      if (ev.session_id !== s.session?.id) return base;
+      return { ...base, suggestionTick: s.suggestionTick + 1 };
+    case "speaker.renamed": {
+      // A speaker got (or lost) a name: every caption already on screen follows at once, nothing is re-fetched or regenerated.
+      if (ev.session_id !== s.session?.id) return base;
+      const key = String(p.speaker_key ?? "");
+      const shown = String(p.speaker ?? "");
+      if (!key || !shown) return base;
+      const finals = s.finals.map((f) => (f.speaker_key === key && f.speaker !== shown ? { ...f, speaker: shown } : f));
+      return { ...base, finals, suggestionTick: s.suggestionTick + 1 };
     }
     case "speakers.status": {
       if (!ev.session_id) return base;

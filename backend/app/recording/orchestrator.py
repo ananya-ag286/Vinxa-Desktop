@@ -27,6 +27,9 @@ from ..speakers import EngineUnavailable, LabelResult, SessionSpeakers, SpeakerS
 from ..speakers.separator import FALLBACK_KEY, FALLBACK_LABEL, PENDING_KEY
 from ..speakers.wordsplit import split_at_change
 from ..transcription.base import SttFailure, SttProvider, SttResult, SttStream
+from ..names.engine import Turn
+from ..names.reader import ReaderRegistry, WindowRef
+from ..names.session import NameAnalysis
 
 log = logging.getLogger("vinxa.recording")
 
@@ -34,6 +37,8 @@ NOTICE_VERSION = "1"
 # Feature-specific notice for experimental speaker identification (separate from recording consent). Bump it
 # whenever the wording the user sees in the consent popup/dialog changes materially.
 SPEAKER_NOTICE_VERSION = "1"
+# Separate, optional notice for reading participant names from one meeting window (Phase 3.1).
+NAME_NOTICE_VERSION = "1"
 CONSENT_TTL_S = 120
 FINISH_TIMEOUT_S = 6.0
 LEVEL_INTERVAL_S = 0.15
@@ -62,6 +67,7 @@ class ConsentReceipt:
     expires: float
     speaker_separation: bool = False   # this receipt also carries the user's speaker-identification consent
     speaker_notice_version: str | None = None
+    name_analysis: bool = False        # ... and the separate consent to read participant names from one window
 
 
 @dataclass
@@ -101,6 +107,7 @@ class ActiveSession:
     pending_words: dict[str, tuple] = field(default_factory=dict)   # experimental word split: late-labelled lines awaiting their label
     remote_starts: dict[str, int] = field(default_factory=dict)  # remote segment id -> start_ms
     speakers_notified: bool = False
+    names: NameAnalysis | None = None              # consent-gated meeting-name analysis (RAM only; None when not consented)
     provider: object = None                        # the speech provider chosen for this session (online or offline)
 
 
@@ -108,7 +115,9 @@ class Orchestrator:
     def __init__(self, repo: Repository, hub: EventHub, devices: DeviceProvider, stt: SttProvider | None,
                  on_session_saved: Callable[[str], None], notes_provider_name: str | None,
                  clock: Callable[[], float] = time.monotonic, speakers: SpeakerService | None = None,
-                 offline_stt: SttProvider | None = None, offline_notes_name: str = "Local offline notes (rules, not AI)") -> None:
+                 offline_stt: SttProvider | None = None, offline_notes_name: str = "Local offline notes (rules, not AI)",
+                 name_readers: ReaderRegistry | None = None) -> None:
+        self.name_readers = name_readers or ReaderRegistry()
         self.offline_stt = offline_stt
         self.offline_notes_name = offline_notes_name
         self.repo = repo
@@ -203,13 +212,23 @@ class Orchestrator:
             if req.speaker_notice_version != SPEAKER_NOTICE_VERSION:
                 raise ApiError(409, "CONSENT_OUTDATED", "The speaker identification notice changed. Review it again.")
             self._require_speakers_ready()
+        if req.name_analysis:
+            # Separate consent: needs the notice the user saw, speaker identification (voice clusters to attach names to)
+            # and a reader that is actually available. Never implied by any other consent or setting.
+            if req.name_notice_version != NAME_NOTICE_VERSION:
+                raise ApiError(409, "CONSENT_OUTDATED", "The meeting-name notice changed. Review it again.")
+            if not req.speaker_separation:
+                raise ApiError(409, "NAME_ANALYSIS_NEEDS_SPEAKERS", "Name detection needs speaker identification for this recording.")
+            if not self.name_readers.available():
+                raise ApiError(409, "NAME_READER_UNAVAILABLE", "No meeting-window reader is available in this build.")
         now = time.monotonic()
         self._receipts = {k: r for k, r in self._receipts.items() if r.expires > now}
         receipt = ConsentReceipt(id=str(uuid.uuid4()), mode=req.mode, mic_device_id=req.mic_device_id,
                                  system_device_id=req.system_device_id, notice_version=req.notice_version,
                                  accepted_at=utc_now(), expires=now + CONSENT_TTL_S,
                                  speaker_separation=req.speaker_separation,
-                                 speaker_notice_version=SPEAKER_NOTICE_VERSION if req.speaker_separation else None)
+                                 speaker_notice_version=SPEAKER_NOTICE_VERSION if req.speaker_separation else None,
+                                 name_analysis=req.name_analysis)
         self._receipts[receipt.id] = receipt
         return receipt
 
@@ -256,13 +275,19 @@ class Orchestrator:
             system_name = self._device_name("system", req.system_device_id, scan)
             title = (req.title or "").strip() or f"Meeting {datetime.now().strftime('%d %b %Y, %H:%M')}"
             separation, speakers_error = await self._separation_wanted(receipt)
+            window = WindowRef(req.name_window.id, req.name_window.title) if req.name_window is not None else None
+            if receipt.name_analysis and window is None:
+                raise ApiError(409, "NAME_WINDOW_REQUIRED", "Choose the meeting window to read names from, or turn name detection off.")
+            names_on = bool(receipt.name_analysis and window is not None and separation and self.name_readers.available())
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
                 consent_at=receipt.accepted_at, mic_device_id=req.mic_device_id, mic_name=mic_name,
                 system_device_id=req.system_device_id, system_name=system_name, stt_provider=provider.name,
                 notes_provider=self.offline_notes_name if offline else self.notes_provider_name, speaker_separation=separation,
                 speaker_consent_version=receipt.speaker_notice_version if separation else None,
-                speaker_consent_at=receipt.accepted_at if separation else None)
+                speaker_consent_at=receipt.accepted_at if separation else None,
+                name_analysis=names_on, names_consent_version=NAME_NOTICE_VERSION if names_on else None,
+                names_consent_at=receipt.accepted_at if names_on else None)
             self._loop = asyncio.get_running_loop()
             self.active = ActiveSession(id=session_id, mic_device_id=req.mic_device_id,
                                         system_device_id=req.system_device_id, mic_name=mic_name,
@@ -295,6 +320,8 @@ class Orchestrator:
                 raise ApiError(500, "INTERNAL_ERROR", "Recording could not start.") from None
             self._set_state("recording")
             self._ticker = asyncio.create_task(self._tick())
+            if receipt.name_analysis:
+                await self._start_names(self.active, window if names_on else None)
             return session_id
 
     async def pause(self, session_id: str) -> None:
@@ -302,6 +329,8 @@ class Orchestrator:
             a = self._require_session(session_id)
             if self.state != "recording":
                 raise invalid_state()
+            if a.names is not None:
+                a.names.pause()                       # nothing is read from the meeting window while recording is paused
             self._set_state("pausing")
             await self._close_epoch(graceful=True)
             if a.speakers is not None:
@@ -329,6 +358,8 @@ class Orchestrator:
                 a.paused_total_s += self.clock() - a.paused_since
                 a.paused_since = None
             self.repo.update_session(a.id, status="recording")
+            if a.names is not None:
+                a.names.resume()
             self._set_state("recording")
 
     async def restart_audio(self, session_id: str, mic_device_id: str | None = None,
@@ -426,9 +457,12 @@ class Orchestrator:
             if self.state not in ("recording", "paused"):
                 raise invalid_state()
             self._set_state("stopping")
+            if self.active is not None and self.active.names is not None:
+                await self.active.names.halt()        # stop reading the meeting window first; evidence is kept for one last evaluation
             await self._close_epoch(graceful=True)
             if self.active is not None:
                 await self._finish_speakers(self.active, correct=True)
+                await self._finish_names(self.active, final=True)     # uses the corrected speaker labels, then forgets everything
             self._finalize_session(partial_reason=None)
             self._set_state("idle")
 
@@ -446,6 +480,7 @@ class Orchestrator:
                 return
             self.state = "stopping"
             await self._close_epoch(graceful=True, timeout_s=3.0)
+            await self._finish_names(self.active, final=False)
             await self._finish_speakers(self.active, correct=False)
             self._finalize_session(partial_reason="The app closed while recording.")
             self.state = "idle"
@@ -479,6 +514,7 @@ class Orchestrator:
             return
         log.warning("recording failed: %s", code)
         await self._close_epoch(graceful=False)
+        await self._finish_names(self.active, final=False)
         await self._finish_speakers(self.active, correct=False)
         self.error = ApiErrorDetail(code=code, message=message, retryable=True)
         has_text = self.active.final_count > 0
@@ -765,6 +801,56 @@ class Orchestrator:
             "new_segment": second.model_dump()})
         return True
 
+    # ------------------------------------------------------------------ meeting-name analysis (optional, separate consent)
+    async def _start_names(self, a: ActiveSession, window: WindowRef | None) -> None:
+        """Start the reader on the one window the user chose. Any problem only ends name analysis: recording is unaffected."""
+        sid = a.id
+        reader = self.name_readers.get()
+        if window is None or reader is None:
+            self.hub.emit("names.status", sid, {"state": "failed", "reader": None, "window_title": "", "suggestions": 0, "dropped": 0,
+                                                "reading": False, "message": "Name detection could not start. Recording continues."})
+            return
+        a.names = NameAnalysis(
+            session_id=sid, reader=reader, window=window, now_ms=self._elapsed_ms, emit=lambda t, p: self.hub.emit(t, sid, p),
+            load_turns=lambda: self._name_turns(sid), load_context=lambda: self._name_context(sid),
+            persist=lambda rows: self.repo.replace_name_suggestions(sid, rows))
+        await a.names.start()
+
+    async def _names_tick(self) -> None:
+        a = self.active
+        if a is not None and a.names is not None and self.state == "recording":
+            try:
+                await a.names.maybe_evaluate()
+            except Exception:  # noqa: BLE001 - name analysis must never disturb recording
+                log.exception("name evaluation failed")
+
+    async def _finish_names(self, a: ActiveSession | None, final: bool) -> None:
+        """Stop and forget: reader closed, buffers cleared. `final` = one last evaluation with the corrected labels first."""
+        n = None if a is None else a.names
+        if a is None or n is None:
+            return
+        try:
+            await (n.finalize() if final else n.discard())
+        except Exception:  # noqa: BLE001
+            log.exception("could not finish name analysis")
+        a.names = None
+
+    def _name_turns(self, session_id: str) -> list[Turn]:
+        segs, _ = self.repo.list_segments(session_id)
+        out: list[Turn] = []
+        for s in segs:
+            if s.source == "mic":
+                out.append(Turn(s.id, "you", s.start_ms, s.end_ms, s.text, True))
+                continue
+            key = s.speaker_key or "remote"
+            out.append(Turn(s.id, key, s.start_ms, s.end_ms, s.text, key.startswith("remote-") and not s.speaker_change))
+        return out
+
+    def _name_context(self, session_id: str) -> tuple[dict[str, str], set[tuple[str, str]]]:
+        confirmed = {s.speaker_key: s.display_name for s in self.repo.list_speakers(session_id) if s.name_confirmed and s.display_name}
+        dismissed = {(seg[3:], nk) for seg, nk in self.repo.dismissed_suggestions(session_id) if seg.startswith("mw:")}
+        return confirmed, dismissed
+
     async def _finish_speakers(self, a: ActiveSession, correct: bool) -> None:
         """Stop speaker processing for the session: drain, optionally correct labels, release all
         audio and embeddings. Bounded; failures only mean the live labels stay. Lock held by caller."""
@@ -851,6 +937,7 @@ class Orchestrator:
         try:
             while True:
                 await asyncio.sleep(LEVEL_INTERVAL_S)
+                await self._names_tick()
                 a = self.active
                 if a is None:
                     return

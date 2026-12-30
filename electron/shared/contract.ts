@@ -116,6 +116,8 @@ export interface Session {
   notes_status: NotesStatus;
   notes_error: string | null;
   partial_reason: string | null;
+  /** The user also consented to reading participant names from one meeting window for this session. */
+  name_analysis?: boolean;
   mic_name: string;
   system_name: string;
   stt_provider: string;
@@ -199,10 +201,34 @@ export interface Readiness {
   replay_mode: boolean;
   issues: { code: string; message: string }[];
   speaker_separation?: SpeakerInfo;
+  name_analysis?: NameAnalysisInfo;
 }
 
 /** Experimental speaker identification (Phase 1.2): the feature-specific notice the user accepts per recording. */
 export const SPEAKER_NOTICE_VERSION = "1";
+
+/** Optional meeting-name analysis (Phase 3.1): its own notice and its own per-recording consent. */
+export const NAME_NOTICE_VERSION = "1";
+export interface NameAnalysisInfo {
+  /** A meeting-window reader exists in this build. False means the option is not offered at all. */
+  available: boolean;
+  notice_version: string;
+  readers: { reader_id: string; label: string; kind: string; platforms: string[]; verified: boolean }[];
+  reason: string | null;
+}
+/** A top-level window the user may pick. The id is opaque; the title is shown once and never stored. */
+export interface MeetingWindow { id: string; title: string }
+export type NamesState = "off" | "starting" | "active" | "suspended" | "stopped" | "revoked" | "window_closed" | "failed";
+/** What the persistent "reading names" indicator shows. */
+export interface NamesStatus {
+  state: NamesState;
+  reader: string | null;
+  window_title: string;
+  message: string;
+  suggestions: number;
+  dropped: number;
+  reading: boolean;
+}
 
 export type SpeakerModelState = "not_installed" | "downloading" | "verifying" | "ready" | "error";
 export interface SpeakerModelStatus {
@@ -252,6 +278,9 @@ export interface NameSuggestion {
   start_ms: number;
   status: "suggested" | "conflict";
   names: string[];
+  /** "meeting_window" suggestions come from repeated, matching evidence in the chosen meeting window (aggregates only). */
+  source?: "introduction" | "meeting_window";
+  evidence?: { tier?: string; confidence?: string; units?: number; seconds?: number; groups?: number; kinds?: string[] };
 }
 /** Offline transcription (Phase 2): optional component and local model pack. */
 export interface OfflineInfo {
@@ -350,6 +379,9 @@ export interface StartRequest {
   system_device_id: string;
   language: Language;
   title?: string;
+  /** The user ticked the separate meeting-name consent and chose one window. Both are required, neither is remembered. */
+  name_analysis?: boolean;
+  name_window?: MeetingWindow;
   /** The user ticked the extra speaker-identification consent for this recording. */
   speaker_separation?: boolean;
 }
@@ -423,6 +455,13 @@ export interface VinxaBridge {
   reassignSegment(id: string, segmentId: string, speakerKey: string): Promise<IpcResult<SpeakerList>>;
   undoSpeakerEdit(id: string): Promise<IpcResult<SpeakerList>>;
   getOfflineInfo(): Promise<IpcResult<OfflineInfo>>;
+  /** Titles of the open windows, for the user's choice. Only called after the user ticked the name-analysis consent. */
+  listMeetingWindows(): Promise<IpcResult<MeetingWindow[]>>;
+  getNamesStatus(): Promise<IpcResult<NamesStatus>>;
+  /** Stop reading the meeting window now (suggestions so far stay for review). */
+  stopNames(): Promise<IpcResult<NamesStatus>>;
+  /** Withdraw consent: stop reading, discard all evidence and every unaccepted suggestion. */
+  revokeNames(): Promise<IpcResult<NamesStatus>>;
   getModeRecommendation(): Promise<IpcResult<ModeRecommendation>>;
   /** `expectedBytes` must equal the size the user was shown and confirmed. */
   downloadOfflineModel(expectedBytes: number): Promise<IpcResult<OfflineInfo>>;
@@ -480,6 +519,10 @@ export const IPC = {
   reassignSegment: "vinxa:reassign-segment",
   undoSpeakerEdit: "vinxa:undo-speaker-edit",
   getOfflineInfo: "vinxa:get-offline-info",
+  listMeetingWindows: "vinxa:list-meeting-windows",
+  getNamesStatus: "vinxa:get-names-status",
+  stopNames: "vinxa:stop-names",
+  revokeNames: "vinxa:revoke-names",
   getModeRecommendation: "vinxa:get-mode-recommendation",
   downloadOfflineModel: "vinxa:download-offline-model",
   cancelOfflineModelDownload: "vinxa:cancel-offline-model",

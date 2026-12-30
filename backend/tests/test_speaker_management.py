@@ -244,9 +244,12 @@ def test_active_recording_cannot_be_edited(harness):
                                                 "system_device_id": SYS}).json()["receipt_id"]
     sid = client.post("/api/v1/recording/start", json={"receipt_id": rid, "mode": "online", "mic_device_id": MIC,
                                                        "system_device_id": SYS, "language": "auto"}).json()["session_id"]
-    r = client.patch(f"{U}/{sid}/speakers/remote-1", json={"display_name": "X"})
+    # Phase 3.1: names can be changed while recording, but only for speakers that exist; merging and moving lines wait.
+    assert client.patch(f"{U}/{sid}/speakers/remote-1", json={"display_name": "X"}).status_code == 404
+    r = client.post(f"{U}/{sid}/speakers/merge", json={"source_key": "remote-1", "target_key": "remote-2"})
     assert r.status_code == 409 and r.json()["error"]["code"] == "RECORDING_ACTIVE"
-    assert client.post(f"{U}/{sid}/speakers/undo", json={}).status_code == 409
+    assert client.post(f"{U}/{sid}/segments/nope/speaker", json={"speaker_key": "unknown"}).status_code == 409
+    assert client.post(f"{U}/{sid}/speakers/undo", json={}).status_code == 404
     client.post("/api/v1/recording/stop", json={"session_id": sid})
 
 

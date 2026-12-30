@@ -404,7 +404,8 @@ def test_v1_database_migrates_without_losing_data(tmp_path, monkeypatch):
     assert new.get_session("s1").speaker_separation is False and new.list_speakers("s1") == []
     assert new.get_session("s1").speaker_consent_version is None and new.last_speaker_edit("s1") is None
     versions = [v for (v,) in new._conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
+    assert new.get_session("s1").name_analysis is False and new.list_name_suggestions("s1") == []   # Phase 3.1: off for old sessions
     new.close()
 
 

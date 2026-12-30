@@ -35,7 +35,8 @@ from .models import (ConsentRequest, EmptyBody, ModelDownloadRequest, RenameRequ
 from .speakers.introductions import suggest as suggest_names
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
-from .recording.orchestrator import NOTICE_VERSION, Orchestrator
+from .recording.orchestrator import NAME_NOTICE_VERSION, NOTICE_VERSION, Orchestrator
+from .names.reader import ReaderRegistry
 from .services.export import suggested_filename, to_markdown
 from .devmock import MockNotesProvider, MockSttProvider
 from .speakers import ModelError, ModelManager, SpeakerService
@@ -113,12 +114,19 @@ def build_providers(config: Config, dev: bool) -> tuple[DeviceProvider, SttProvi
 def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | None,
                notes_provider: NotesProvider | None, token: str,
                allowed_hosts: set[str] | None = None, speakers: SpeakerService | None = None,
-               offline_stt: LocalWhisperProvider | None = None) -> FastAPI:
+               offline_stt: LocalWhisperProvider | None = None, name_readers: ReaderRegistry | None = None) -> FastAPI:
     hub = EventHub()
     notes = NotesService(repo, hub, notes_provider, offline_builder=build_offline_notes)
     orch = Orchestrator(repo, hub, devices, stt, on_session_saved=notes.enqueue,
                         notes_provider_name=notes_provider.name if notes_provider else None, speakers=speakers,
-                        offline_stt=offline_stt)
+                        offline_stt=offline_stt, name_readers=name_readers)
+    def name_readiness() -> dict:
+        """Meeting-name analysis is only offered when a reader exists. None ships for real meeting applications yet."""
+        regs = orch.name_readers
+        return {"available": regs.available(), "notice_version": NAME_NOTICE_VERSION,
+                "readers": [{"reader_id": c.reader_id, "label": c.label, "kind": c.kind, "platforms": list(c.platforms),
+                             "verified": c.verified} for c in regs.capabilities()],
+                "reason": None if regs.available() else "No meeting-window reader has been verified yet, so name detection is not available."}
     offline_models = offline_stt.models if offline_stt is not None else None
     if offline_models is not None:  # the offline model can never be removed while an offline recording uses it
         offline_models.bind(in_use=lambda: offline_stt.in_use() or bool(orch.active and orch.active.provider is offline_stt))
@@ -250,7 +258,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
                                  "word_timestamps": bool(caps and caps.word_timestamps)},
                 "notes_provider": notes_provider.name if notes_provider else None,
                 "notice_version": NOTICE_VERSION, "replay_mode": devices.is_replay, "issues": issues,
-                "speaker_separation": speakers_status()}
+                "speaker_separation": speakers_status(), "name_analysis": name_readiness()}
 
     @app.get(f"{api}/devices")
     async def list_devices():
@@ -320,6 +328,33 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     async def stop(body: SessionCommand):
         await orch.stop(body.session_id)
         return {"session_id": body.session_id, "state": orch.state}
+
+    # ---- optional meeting-name analysis: status and the user's two independent controls ----
+    def _active_names():
+        n = orch.active.names if orch.active is not None else None
+        if n is None:
+            raise ApiError(409, "NAMES_NOT_ACTIVE", "Name detection is not running.")
+        return n
+
+    @app.get(f"{api}/recording/names")
+    async def names_state():
+        n = orch.active.names if orch.active is not None else None
+        return n.status() if n is not None else {"state": "off", "reader": None, "window_title": "", "message": "",
+                                                 "suggestions": 0, "dropped": 0, "reading": False}
+
+    @app.post(f"{api}/recording/names/stop")
+    async def names_stop(_body: EmptyBody = Body(default_factory=EmptyBody)):
+        """Stop reading the meeting window now. Aggregated suggestions so far stay for review; raw evidence is discarded."""
+        n = _active_names()
+        await n.stop()
+        return n.status()
+
+    @app.post(f"{api}/recording/names/revoke")
+    async def names_revoke(_body: EmptyBody = Body(default_factory=EmptyBody)):
+        """Withdraw consent: stop reading, discard all evidence and every suggestion that was not accepted. Recording continues."""
+        n = _active_names()
+        await n.revoke()
+        return n.status()
 
     @app.post(f"{api}/recording/restart-audio")
     async def restart_audio(body: RestartAudioRequest):
@@ -482,48 +517,108 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         repo.set_settings({"speaker_separation": False})  # nothing to run without the model
         return speakers_status()
 
-    # ---- saved-session speaker management (Step C) ----
+    # ---- speaker management (Step C) and name suggestions (Step E, meeting window since Phase 3.1) ----
+    # Renaming, accepting or dismissing a name, and undoing a rename, also work while the session is still recording;
+    # merging and moving lines stay saved-session only.
+    def _is_live(session_id: str) -> bool:
+        return orch.active is not None and orch.active.id == session_id
+
     def _speaker_payload(session_id: str) -> dict:
         return {"items": [s.model_dump() for s in repo.speaker_summaries(session_id)],
                 "undo": {"available": repo.last_speaker_edit(session_id) is not None,
                          "summary": repo.last_speaker_edit(session_id)}}
 
-    def _after_speaker_edit(session_id: str, summary: str | None = None) -> dict:
-        repo.rebuild_search(session_id)  # search and exports use the current names
-        s = repo.get_session(session_id)
-        if s is not None:
-            hub.emit("session.updated", session_id, {"session": s.model_dump()})
+    def _shown_names(session_id: str) -> dict[str, tuple[str, str | None]]:
+        """speaker key -> (text shown in captions and notes, the user's confirmed name or None)."""
+        return {s.speaker_key: (s.display_name if s.name_confirmed and s.display_name else s.label,
+                                s.display_name if s.name_confirmed else None) for s in repo.list_speakers(session_id)}
+
+    def _after_speaker_edit(session_id: str, summary: str | None = None, before: dict | None = None) -> dict:
+        if not _is_live(session_id):
+            repo.rebuild_search(session_id)  # search and exports use the current names
+            s = repo.get_session(session_id)
+            if s is not None:
+                hub.emit("session.updated", session_id, {"session": s.model_dump()})
+        if before is not None:  # live captions, notes and exports resolve names by speaker key: tell the UI what changed
+            for key, (shown, confirmed) in _shown_names(session_id).items():
+                if before.get(key, (None, None))[0] != shown:
+                    hub.emit("speaker.renamed", session_id, {"speaker_key": key, "speaker": shown, "display_name": confirmed})
         return {**_speaker_payload(session_id), "summary": summary}
 
     def _suggestions(session_id: str) -> list:
         segs, _ = repo.list_segments(session_id)
         return suggest_names(segs, repo.list_speakers(session_id), repo.dismissed_suggestions(session_id))
+
+    def _mw_suggestions(session_id: str) -> list[dict]:
+        """Suggestions from the optional meeting-window analysis: aggregates only, never applied without the user."""
+        rows = repo.list_name_suggestions(session_id)
+        if not rows:
+            return []
+        speakers = {s.speaker_key: s for s in repo.list_speakers(session_id)}
+        dismissed = repo.dismissed_suggestions(session_id)
+        out = []
+        for r in rows:
+            sp = speakers.get(r["speaker_key"])
+            if sp is None or sp.name_confirmed or (f"mw:{r['speaker_key']}", r["name_key"]) in dismissed:
+                continue                                    # confirmed names are never touched; dismissed stays dismissed
+            ev = r["evidence"]
+            out.append({"segment_id": f"mw:{r['speaker_key']}", "speaker_key": r["speaker_key"], "speaker": sp.label, "name": r["name"],
+                        "name_key": r["name_key"], "phrase": "", "start_ms": sp.first_ms, "status": r["status"],
+                        "names": ev.get("names") or ([r["name"]] if r["name"] else []), "source": "meeting_window",
+                        "evidence": {k: ev.get(k) for k in ("tier", "confidence", "units", "seconds", "groups", "kinds") if k in ev}})
+        return out
+
     def _suggestion_payload(session_id: str) -> dict:
-        return {"items": [x.public() for x in _suggestions(session_id)]}
+        return {"items": [{**x.public(), "source": "introduction"} for x in _suggestions(session_id)] + _mw_suggestions(session_id)}
+
+    def _announce_suggestions(session_id: str) -> None:
+        if _is_live(session_id):
+            hub.emit("speaker.suggestions", session_id, {"count": len(_suggestion_payload(session_id)["items"])})
+
     @app.get(f"{api}/sessions/{{session_id}}/speakers/suggestions")
     async def speaker_suggestions(session_id: str):
         _session_or_404(session_id)
         return _suggestion_payload(session_id)
+
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/accept")
     async def accept_suggestion(session_id: str, segment_id: str, body: SuggestionAcceptRequest):
-        _require_saved(session_id)
-        item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
-        if item is None:
-            raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
-        if item.status != "suggested":
-            raise ApiError(409, "SUGGESTION_CONFLICT", "Different names were heard for this speaker. Rename it yourself.")
-        chosen = (body.name or item.name).strip()
-        result = _after_speaker_edit(session_id, repo.rename_speaker(session_id, item.speaker_key, chosen))
+        _session_or_404(session_id)
+        before = _shown_names(session_id)
+        if segment_id.startswith("mw:"):
+            mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
+            if mw is None:
+                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            if mw["status"] != "suggested":
+                raise ApiError(409, "SUGGESTION_CONFLICT", "The meeting showed different names for this speaker. Rename it yourself.")
+            summary = repo.rename_speaker(session_id, mw["speaker_key"], (body.name or mw["name"]).strip())
+        else:
+            item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
+            if item is None:
+                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            if item.status != "suggested":
+                raise ApiError(409, "SUGGESTION_CONFLICT", "Different names were heard for this speaker. Rename it yourself.")
+            summary = repo.rename_speaker(session_id, item.speaker_key, (body.name or item.name).strip())
+        result = _after_speaker_edit(session_id, summary, before)
+        _announce_suggestions(session_id)
         return {**result, "suggestions": _suggestion_payload(session_id)["items"]}
+
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/dismiss")
     async def dismiss_suggestion(session_id: str, segment_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
-        _require_saved(session_id)
-        item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
-        if item is None:
-            raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
-        for seg_id, key in item.candidates:
-            repo.dismiss_suggestion(session_id, seg_id, key)
+        _session_or_404(session_id)
+        if segment_id.startswith("mw:"):
+            mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
+            if mw is None:
+                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            repo.dismiss_suggestion(session_id, segment_id, mw["name_key"])
+        else:
+            item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
+            if item is None:
+                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            for seg_id, key in item.candidates:
+                repo.dismiss_suggestion(session_id, seg_id, key)
+        _announce_suggestions(session_id)
         return _suggestion_payload(session_id)
+
     @app.get(f"{api}/sessions/{{session_id}}/speakers")
     async def session_speakers(session_id: str):
         _session_or_404(session_id)
@@ -531,8 +626,12 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
 
     @app.patch(f"{api}/sessions/{{session_id}}/speakers/{{speaker_key}}")
     async def rename_speaker(session_id: str, speaker_key: str, body: SpeakerRenameRequest):
-        _require_saved(session_id)
-        return _after_speaker_edit(session_id, repo.rename_speaker(session_id, speaker_key, body.display_name))
+        _session_or_404(session_id)
+        before = _shown_names(session_id)
+        summary = repo.rename_speaker(session_id, speaker_key, body.display_name)
+        result = _after_speaker_edit(session_id, summary, before)
+        _announce_suggestions(session_id)
+        return result
 
     @app.post(f"{api}/sessions/{{session_id}}/speakers/merge")
     async def merge_speakers(session_id: str, body: SpeakerMergeRequest):
@@ -541,8 +640,15 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
 
     @app.post(f"{api}/sessions/{{session_id}}/speakers/undo")
     async def undo_speaker(session_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
-        _require_saved(session_id)
-        return _after_speaker_edit(session_id, repo.undo_speaker_edit(session_id))
+        _session_or_404(session_id)
+        before = _shown_names(session_id)
+        if _is_live(session_id):  # only a rename can be undone while recording, and only that speaker's name changes
+            summary = repo.undo_speaker_rename(session_id)
+        else:
+            summary = repo.undo_speaker_edit(session_id)
+        result = _after_speaker_edit(session_id, summary, before)
+        _announce_suggestions(session_id)
+        return result
 
     @app.post(f"{api}/sessions/{{session_id}}/segments/{{segment_id}}/speaker")
     async def reassign_segment(session_id: str, segment_id: str, body: SegmentSpeakerRequest):

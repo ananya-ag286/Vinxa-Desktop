@@ -113,3 +113,42 @@ describe("speaker label events", () => {
     expect(s.speakerNotice).toBeNull();
   });
 });
+
+describe("meeting-name events", () => {
+  const withLines = () => {
+    let s = liveReducer(recording, { type: "event", event: ev("transcript.final", { segment: { ...seg("a", 500, "system"), speaker_key: "remote-1", speaker: "Remote 1" } }) });
+    s = liveReducer(s, { type: "event", event: ev("transcript.final", { segment: { ...seg("b", 3000, "system"), speaker_key: "remote-2", speaker: "Remote 2" } }, 2) });
+    return liveReducer(s, { type: "event", event: ev("transcript.final", { segment: { ...seg("c", 6000, "system"), speaker_key: "remote-1", speaker: "Remote 1" } }, 3) });
+  };
+  it("speaker.renamed relabels every caption of that speaker at once, keeps ids and order, and is idempotent", () => {
+    let s = withLines();
+    s = liveReducer(s, { type: "event", event: ev("speaker.renamed", { speaker_key: "remote-1", speaker: "Rahul Sharma", display_name: "Rahul Sharma" }, 4) });
+    expect(s.finals.map((f) => [f.id, f.speaker])).toEqual([["a", "Rahul Sharma"], ["b", "Remote 2"], ["c", "Rahul Sharma"]]);
+    const again = liveReducer(s, { type: "event", event: ev("speaker.renamed", { speaker_key: "remote-1", speaker: "Rahul Sharma", display_name: "Rahul Sharma" }, 5) });
+    expect(again.finals).toEqual(s.finals);
+    const undone = liveReducer(s, { type: "event", event: ev("speaker.renamed", { speaker_key: "remote-1", speaker: "Remote 1", display_name: null }, 6) });
+    expect(undone.finals.map((f) => f.speaker)).toEqual(["Remote 1", "Remote 2", "Remote 1"]);
+  });
+  it("ignores renames for another session or without a speaker", () => {
+    const s = withLines();
+    const other = liveReducer(s, { type: "event", event: ev("speaker.renamed", { speaker_key: "remote-1", speaker: "X" }, 4, "other") });
+    const empty = liveReducer(s, { type: "event", event: ev("speaker.renamed", { speaker_key: "", speaker: "X" }, 5) });
+    expect(other.finals).toEqual(s.finals);
+    expect(empty.finals).toEqual(s.finals);
+  });
+  it("tracks the reader status for the active session only and forgets it when the recording ends", () => {
+    const status = { state: "active", reader: "mock", window_title: "Meeting", message: "", suggestions: 0, dropped: 0, reading: true };
+    let s = liveReducer(recording, { type: "event", event: ev("names.status", status) });
+    expect(s.names?.state).toBe("active");
+    s = liveReducer(s, { type: "event", event: ev("names.status", { ...status, state: "revoked" }, 2, "other") });
+    expect(s.names?.state).toBe("active");
+    s = liveReducer(s, { type: "event", event: ev("recording.state", { state: "idle", active_session: null, capture_active: false, elapsed_ms: 0, active_duration_ms: 0, error: null }, 3) });
+    expect(s.names).toBeNull();
+  });
+  it("bumps a reload counter when suggestions change", () => {
+    let s = liveReducer(recording, { type: "event", event: ev("speaker.suggestions", { count: 2 }) });
+    expect(s.suggestionTick).toBe(1);
+    s = liveReducer(s, { type: "event", event: ev("speaker.suggestions", { count: 1 }, 2, "other") });
+    expect(s.suggestionTick).toBe(1);
+  });
+});

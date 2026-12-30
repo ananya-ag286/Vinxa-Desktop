@@ -86,6 +86,7 @@ class Session(BaseModel):
     segment_count: int = 0
     speaker_separation: bool = False  # experimental speaker separation was used for this session
     speaker_consent_version: str | None = None  # feature-specific consent notice the user accepted for it
+    name_analysis: bool = False  # the user also consented to reading participant names from one meeting window
 
 
 OwnerStatus = Literal["speaker", "named", "needs_confirmation", "unassigned"]
@@ -194,6 +195,15 @@ class ConsentRequest(Strict):
     # `speaker_separation: true` is only valid together with the speaker notice version the user saw.
     speaker_separation: bool = False
     speaker_notice_version: str | None = Field(default=None, max_length=16)
+    # Separate, optional consent for meeting-name analysis (needs speaker identification). Never remembered.
+    name_analysis: bool = False
+    name_notice_version: str | None = Field(default=None, max_length=16)
+
+
+class NameWindow(Strict):
+    """The one meeting window the user chose for name analysis. `id` is opaque; the title is shown, never stored."""
+    id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9:_\-.]+$")
+    title: str = Field(default="", max_length=200)
 
 
 class StartRequest(Strict):
@@ -203,6 +213,7 @@ class StartRequest(Strict):
     system_device_id: str = Field(min_length=1, max_length=300)
     language: Language = "auto"
     title: str | None = Field(default=None, max_length=120)
+    name_window: NameWindow | None = None  # the one window chosen for name analysis (only with the separate consent)
 
 
 class SessionCommand(Strict):

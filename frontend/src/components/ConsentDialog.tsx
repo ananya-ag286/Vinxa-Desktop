@@ -1,6 +1,7 @@
 import { Mic, Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { LANGUAGE_LABELS, type Language, type Mode } from "../../../electron/shared/contract";
+import { LANGUAGE_LABELS, type Language, type MeetingWindow, type Mode } from "../../../electron/shared/contract";
+import { NameConsentOption } from "./NameConsentOption";
 import { SpeakerConsentOption } from "./SpeakerConsentOption";
 import { Button, Dialog } from "./ui";
 
@@ -12,20 +13,25 @@ export interface ConsentDetails {
   notesProvider: string | null;
   /** The experimental speaker option is enabled in Settings and may be offered. */
   speakerOffered?: boolean;
+  /** A meeting-window reader exists, so the separate name-detection consent may be offered (needs the speaker option). */
+  nameOffered?: boolean;
   /** Offline: local transcription, no audio or text leaves this PC. */
   mode?: Mode;
 }
 
 /** Recording consent. Cancel has initial focus; Start stays disabled until the checkbox is ticked. */
 export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm }: {
-  open: boolean; details: ConsentDetails; busy: boolean; error: string | null; onCancel: () => void; onConfirm: (speakerSeparation: boolean) => void;
+  open: boolean; details: ConsentDetails; busy: boolean; error: string | null; onCancel: () => void; onConfirm: (speakerSeparation: boolean, nameWindow?: MeetingWindow | null) => void;
 }) {
   const [agreed, setAgreed] = useState(false);
   const [speakerAgreed, setSpeakerAgreed] = useState(false);
+  const [nameAgreed, setNameAgreed] = useState(false);
+  const [nameWindow, setNameWindow] = useState<MeetingWindow | null>(null);
   useEffect(() => {
-    if (open) { setAgreed(false); setSpeakerAgreed(false); } // fresh confirmation every time; never remembered
+    if (open) { setAgreed(false); setSpeakerAgreed(false); setNameAgreed(false); setNameWindow(null); } // fresh confirmation every time; never remembered
   }, [open]);
   const offered = details.speakerOffered === true;
+  const namesOn = offered && speakerAgreed && details.nameOffered === true && nameAgreed;
 
   return (
     <Dialog
@@ -37,7 +43,7 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
       footer={
         <>
           <Button onClick={onCancel} disabled={busy} data-autofocus>Cancel</Button>
-          <Button variant="record" onClick={() => onConfirm(offered && speakerAgreed)} disabled={!agreed} busy={busy}>Start recording</Button>
+          <Button variant="record" onClick={() => (namesOn && nameWindow ? onConfirm(offered && speakerAgreed, nameWindow) : onConfirm(offered && speakerAgreed))} disabled={!agreed || (namesOn && !nameWindow)} busy={busy}>Start recording</Button>
         </>
       }
     >
@@ -69,6 +75,9 @@ export function ConsentDialog({ open, details, busy, error, onCancel, onConfirm 
           <li>{details.mode === "offline" ? "Sessions are saved on this PC only." : "Sessions are saved on this PC. Providers may keep data under their own policies."}</li>
         </ul>
         {offered && <SpeakerConsentOption checked={speakerAgreed} onChange={setSpeakerAgreed} />}
+        {offered && details.nameOffered === true && (
+          <NameConsentOption checked={nameAgreed} onChange={setNameAgreed} window={nameWindow} onWindow={setNameWindow} speakerTicked={speakerAgreed} />
+        )}
         <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line bg-canvas px-3 py-2.5">
           <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[var(--color-accent)]" checked={agreed}
             onChange={(e) => setAgreed(e.target.checked)} />

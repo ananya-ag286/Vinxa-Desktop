@@ -14,12 +14,16 @@ function Swatch({ speakerKey }: { speakerKey: string }) {
 }
 
 /** Saved-session speaker management (experimental feature). Edits are saved immediately and can be undone. */
-export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign }: {
+export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign, live = false, refreshKey = 0 }: {
   sessionId: string;
   onChanged: () => void;
   /** A transcript line the user wants to give to a different speaker. */
   reassign: Segment | null;
   onCloseReassign: () => void;
+  /** Recording is still running: only names can change (no merging, no moving lines). */
+  live?: boolean;
+  /** Changes when names or suggestions changed elsewhere (live events), to reload. */
+  refreshKey?: number;
 }) {
   const [list, setList] = useState<SpeakerList | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -48,7 +52,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
       setSuggestions([]); // suggestions are optional; the speaker list still works
     }
   }, [sessionId]);
-  useEffect(() => { void load(); void loadSuggestions(); }, [load, loadSuggestions]);
+  useEffect(() => { void load(); void loadSuggestions(); }, [load, loadSuggestions, refreshKey]);
   useEffect(() => { if (reassign) setTarget(reassign.speaker_key ?? ""); }, [reassign]);
 
   const edit = async (what: string, fn: () => Promise<SpeakerList>): Promise<boolean> => {
@@ -124,7 +128,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
                   <>
                     <Button size="sm" icon={<Pencil size={12} />} aria-label={`Rename ${shown(s)}`} disabled={!!busy}
                       onClick={() => { setRenaming(s.speaker_key); setName(s.display_name ?? ""); }}>Rename</Button>
-                    {editable.length > 1 && (
+                    {!live && editable.length > 1 && (
                       <Button size="sm" icon={<GitMerge size={12} />} aria-label={`Merge ${shown(s)} into another speaker`} disabled={!!busy}
                         onClick={() => { setMergeSource(s); setMergeTarget(""); }}>Merge</Button>
                     )}
@@ -137,7 +141,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
       </ul>
       {suggestions.length > 0 && (
         <div className="mt-3 space-y-2 rounded-md border border-line bg-canvas p-3" aria-label="Name suggestions">
-          <p className="text-[12.5px] font-medium text-ink">Possible names, from introductions in the transcript</p>
+          <p className="text-[12.5px] font-medium text-ink">{suggestions.some((x) => x.source === "meeting_window") ? "Possible names" : "Possible names, from introductions in the transcript"}</p>
           {suggestions.map((s) => (
             <div key={s.segment_id} className="space-y-1.5 border-t border-line pt-2 first:border-t-0 first:pt-0">
               {s.status === "conflict" ? (
@@ -154,7 +158,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
               ) : (
                 <p className="text-[13px] text-ink"><strong className="font-semibold">{s.speaker}</strong> may be <strong className="font-semibold">{s.name}</strong></p>
               )}
-              <blockquote className="border-l-2 border-line pl-2 text-[12px] text-muted">“{s.phrase.length > 140 ? `${s.phrase.slice(0, 140)}…` : s.phrase}” <span className="tnum">({mmss(s.start_ms)})</span></blockquote>
+              {s.source === "meeting_window" && <p className="text-[12px] text-muted">Seen repeatedly in the meeting window you chose{s.evidence?.units ? ` (${s.evidence.units} matching moments)` : ""}. Check it is the right person before you accept.</p>}<blockquote hidden={s.source === "meeting_window"} className="border-l-2 border-line pl-2 text-[12px] text-muted">“{s.phrase.length > 140 ? `${s.phrase.slice(0, 140)}…` : s.phrase}” <span className="tnum">({mmss(s.start_ms)})</span></blockquote>
               {editing !== s.segment_id && (
                 <div className="flex flex-wrap gap-1.5">
                   {s.status === "suggested" && (
@@ -171,7 +175,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
               )}
             </div>
           ))}
-          <p className="text-[11.5px] text-muted">Suggestions come only from what a speaker says about themselves. Nothing is renamed until you accept.</p>
+          <p className="text-[11.5px] text-muted">{suggestions.some((x) => x.source === "meeting_window") ? "Suggestions come from what a speaker says about themselves or from repeated matching evidence in the meeting window you chose. Nothing is renamed until you accept." : "Suggestions come only from what a speaker says about themselves. Nothing is renamed until you accept."}</p>
         </div>
       )}
       <div className="mt-3 flex items-center gap-2">
@@ -180,8 +184,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign 
         {list?.undo.available && list.undo.summary && <span className="truncate text-[12px] text-muted">{list.undo.summary}</span>}
       </div>
       <p className="mt-3 text-[12px] text-muted">
-        Speakers are labelled automatically and can be wrong. Use a name only for people you are sure about. Click a speaker name in the
-        transcript to move that line to someone else.
+        Speakers are labelled automatically and can be wrong. Use a name only for people you are sure about.{live ? "" : " Click a speaker name in the transcript to move that line to someone else."}
       </p>
 
       <Dialog open={!!mergeSource} onClose={() => setMergeSource(null)} title="Merge speakers?"

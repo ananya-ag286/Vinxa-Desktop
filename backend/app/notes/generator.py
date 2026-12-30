@@ -260,6 +260,17 @@ def validate_output(raw_text: str, id_map: dict[str, Segment]) -> ValidatedNotes
     return ValidatedNotes(statements(raw.summary), statements(raw.decisions), actions, dropped)
 
 
+_NEUTRAL_SPEAKER = re.compile(r"You|Remote( Speaker \d+| \d+)?|Unknown Speaker")
+
+
+def _provider_speaker(seg: Segment) -> str:
+    """The speaker label sent to the notes provider. A name the user (or a meeting window) gave a speaker is never sent:
+    only the neutral labels You / Remote / Remote Speaker N / Unknown Speaker leave this PC (Phase 3.1)."""
+    if _NEUTRAL_SPEAKER.fullmatch(seg.speaker or ""):
+        return seg.speaker
+    return "You" if seg.source == "mic" else "Remote"
+
+
 def _fmt_time(ms: int) -> str:
     s = ms // 1000
     return f"{s // 60:02d}:{s % 60:02d}"
@@ -274,7 +285,7 @@ def build_chunks(segments: list[Segment]) -> tuple[list[str], dict[str, Segment]
         short = f"S{n}"
         id_map[short] = seg
         text = seg.text.replace("<transcript>", "").replace("</transcript>", "")
-        line = f"[{short}] ({_fmt_time(seg.start_ms)}) {seg.speaker}: {text}"
+        line = f"[{short}] ({_fmt_time(seg.start_ms)}) {_provider_speaker(seg)}: {text}"
         if current and size + len(line) > CHUNK_CHAR_LIMIT:
             chunks.append("\n".join(current))
             current, size = [], 0

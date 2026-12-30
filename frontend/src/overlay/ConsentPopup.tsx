@@ -1,6 +1,7 @@
 import { ChevronDown, Minus, Mic, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
-import { LANGUAGE_LABELS, type Language, type Mode, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { LANGUAGE_LABELS, type Language, type MeetingWindow, type Mode, type Readiness, type Settings } from "../../../electron/shared/contract";
+import { NameConsentOption } from "../components/NameConsentOption";
 import { DevicePicker } from "../components/DevicePicker";
 import { ModeNotice } from "../components/ModeNotice";
 import { ModeSelect } from "../components/ModeSelect";
@@ -25,6 +26,8 @@ export function ConsentPopup() {
   const [system, setSystem] = useState("");
   const [agreed, setAgreed] = useState(false);
   const [speakerAgreed, setSpeakerAgreed] = useState(false);
+  const [nameAgreed, setNameAgreed] = useState(false);
+  const [nameWindow, setNameWindow] = useState<MeetingWindow | null>(null);
   const [mode, setMode] = useState<Mode>("online");
   const [editDevices, setEditDevices] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -45,6 +48,8 @@ export function ConsentPopup() {
       if (msg.kind !== "consent-open") return;
       setAgreed(false);
       setSpeakerAgreed(false); // the extra consent is never remembered either
+      setNameAgreed(false);    // neither is the meeting-name consent or the window chosen for it
+      setNameWindow(null);
       setBusy(false);
       setError(null);
       setEditDevices(false);
@@ -69,9 +74,11 @@ export function ConsentPopup() {
 
   // The experimental option is offered only when it is enabled in Settings (and therefore installed).
   const speakerOffered = settings?.speaker_separation === true;
+  const nameOffered = speakerOffered && readiness?.name_analysis?.available === true;
+  const namesOn = nameOffered && speakerAgreed && nameAgreed;
   const offlineAvailable = !!readiness?.offline_ready;
   const showMode = offlineAvailable || mode === "offline";
-  const tall = speakerOffered || showMode || !!settings?.mode_recommendation;   // more rows: the window grows instead of scrolling
+  const tall = speakerOffered || nameOffered || showMode || !!settings?.mode_recommendation;   // more rows: the window grows instead of scrolling
   useEffect(() => {
     void getBridge()?.setConsentTall(tall);
   }, [tall]);
@@ -90,7 +97,7 @@ export function ConsentPopup() {
   const sysDev = list.find((d) => d.id === system);
   const language: Language = settings?.language ?? "auto";
   const blocking = readiness?.issues.filter((i) => !i.code.startsWith("NOTES")) ?? [];
-  const ready = !!(mode === "offline" ? readiness?.offline_ready : readiness?.online_ready) && !!micDev && !!sysDev;
+  const ready = !!(mode === "offline" ? readiness?.offline_ready : readiness?.online_ready) && !!micDev && !!sysDev && (!namesOn || !!nameWindow);
 
   const start = async () => {
     setBusy(true);
@@ -99,7 +106,8 @@ export function ConsentPopup() {
       await call(bridge().updateSettings({ mic_device_id: mic, system_device_id: system, ...(showMode ? { default_mode: mode } : {}) }));
       await call(bridge().confirmConsentAndStart({ mic_device_id: mic, system_device_id: system, language: mode === "offline" ? "en" : language,
         ...(mode === "offline" ? { mode: "offline" as const } : {}),
-        ...(speakerOffered && speakerAgreed ? { speaker_separation: true } : {}) }));
+        ...(speakerOffered && speakerAgreed ? { speaker_separation: true } : {}),
+        ...(namesOn && nameWindow ? { name_analysis: true, name_window: nameWindow } : {}) }));
       await call(bridge().closeConsent());
     } catch (e) {
       setError(errorMessage(e));
@@ -152,6 +160,7 @@ export function ConsentPopup() {
           <li>{mode === "offline" ? "Saved on this PC only." : "Saved on this PC. Providers may keep data under their own policies."}</li>
         </ul>
         {speakerOffered && <SpeakerConsentOption compact checked={speakerAgreed} onChange={setSpeakerAgreed} />}
+        {nameOffered && <NameConsentOption compact checked={nameAgreed} onChange={setNameAgreed} window={nameWindow} onWindow={setNameWindow} speakerTicked={speakerAgreed} />}
         {blocking.map((i) => <Banner key={i.code} tone="error" title={i.message} />)}
         {error && <p role="alert" className="font-medium text-rec">{error}</p>}
       </div>
