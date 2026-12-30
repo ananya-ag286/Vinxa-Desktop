@@ -176,3 +176,46 @@ def test_end_to_end_a_late_label_still_splits_the_stored_line_in_place(harness, 
     assert " ".join(s.text for s in lines) == TEXT and lines[0].id == first[0].id      # the original line keeps its id
     assert lines[0].speaker_key != lines[1].speaker_key
     stop(client, sid)
+
+
+# ------------------------------------------------------------------ stop-time correction of split phrases
+def _labelled_split():
+    sp = _speakers()
+    end = _feed(sp, [(A, 3.0), (B, 3.0), (A, 3.0), (B, 3.0)])         # context so both voices are well established
+    res = sp.request_label("s1", 0, 6000).result(timeout=5)
+    assert res.split is not None
+    return sp, res
+
+
+def test_correction_labels_both_parts_of_an_applied_split_without_a_mixed_flag():
+    sp, res = _labelled_split()
+    sp.register_split("s1", "s2")
+    sp.close()
+    out = sp.correct(set())
+    assert set(out) == {"s1", "s2"}
+    assert out["s1"].key == res.split.first_key and out["s2"].key == res.split.second_key and out["s1"].key != out["s2"].key
+    assert not out["s1"].speaker_change and not out["s2"].speaker_change
+
+
+def test_correction_never_changes_a_user_assigned_part_and_unapplied_splits_behave_as_before():
+    sp, _ = _labelled_split()
+    sp.register_split("s1", "s2")
+    sp.close()
+    assert set(sp.correct({"s2"})) == {"s1"}                         # the user's assignment of the second part is final
+    sp2, _ = _labelled_split()                                         # the split was not applied (words disagreed)
+    sp2.close()
+    out = sp2.correct(set())
+    assert set(out) == {"s1"} and out["s1"].speaker_change is True    # whole phrase keeps its mixed marker
+
+
+def test_end_to_end_stop_keeps_both_split_lines_with_their_own_speakers(harness, tmp_path):
+    client, devices, repo, clk, sid = _offline_speaker_session(harness, tmp_path, WordEngine(), split=True)
+    play(devices, [((A, 3.0), (B, 3.0))], clk=clk)
+    play(devices, [((0, 1.5),)], clk=clk)
+    lines = wait_for(lambda: (lambda x: x if len(x) >= 2 else None)(remote(repo, sid)), timeout=10)
+    before = sorted(lines, key=lambda s: s.start_ms)
+    stop(client, sid)
+    after = sorted(remote(repo, sid), key=lambda s: s.start_ms)
+    assert [(s.id, s.text, s.start_ms, s.end_ms) for s in after] == [(s.id, s.text, s.start_ms, s.end_ms) for s in before]
+    assert after[0].speaker_key != after[1].speaker_key and all(s.speaker_key.startswith("remote-") for s in after)
+    assert not any(s.speaker_change for s in after)

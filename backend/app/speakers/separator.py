@@ -65,6 +65,7 @@ class SplitPlan:
     first_label: str
     second_key: str
     second_label: str
+    first_unit: int = 0            # which of the phrase's two units (largest first) is spoken first
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class _Unit:
     segment_id: str
     first: bool                    # the larger unit of its phrase (decides the phrase label)
     cluster: int | None
+    side: int | None = None        # word-level split only: 0 = first part of the phrase, 1 = second part
 
 
 @dataclass
@@ -107,6 +109,7 @@ class SessionSpeakers:
         self._lock = threading.Lock()
         self._jobs: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
         self._windows: list[tuple[int, int, np.ndarray]] = []   # worker thread only
+        self._split_pairs: dict[str, str] = {}   # first-part segment id -> second-part segment id (applied word-level splits)
         self._units: list[_Unit] = []                           # worker thread only (until close)
         self._tracker = OnlineTracker(self.p)
         self._numbers: dict[int, int] = {}   # live cluster -> visible speaker number
@@ -138,6 +141,10 @@ class SessionSpeakers:
             a = self._next_win
             self._next_win += int(HOP_S * SR)
             self._put(("win", a, a + int(WINDOW_S * SR)), window=True)
+
+    def register_split(self, first_id: str, second_id: str) -> None:
+        """A phrase was actually cut in two: stop-time correction then labels each part from its own voice evidence."""
+        self._split_pairs[first_id] = second_id
 
     def request_label(self, segment_id: str, start_ms: int, end_ms: int) -> Future:
         fut: Future = Future()
@@ -270,6 +277,9 @@ class SessionSpeakers:
             plan = self._split_plan(np.stack(W[:len(times)]), times, units, clusters, start_ms)
             if plan is not None:
                 res = replace(res, split=plan)
+                for u in self._units[-2:]:
+                    if u.segment_id == segment_id:
+                        u.side = 0 if u.first == (plan.first_unit == 0) else 1
         self.stats.labels += 1
         if len(self.stats.label_ms) < 5000:
             self.stats.label_ms.append((time.perf_counter() - t_req) * 1000)
@@ -305,7 +315,7 @@ class SessionSpeakers:
         second_res = self._result(clusters[1 - first], False, start_ms)
         if first_res.key == second_res.key:
             return None
-        return SplitPlan(switch_ms, first_res.key, first_res.label, second_res.key, second_res.label)
+        return SplitPlan(switch_ms, first_res.key, first_res.label, second_res.key, second_res.label, first)
 
     def _result(self, cluster: int | None, change: bool, start_ms: int) -> LabelResult:
         if cluster is None:
@@ -356,7 +366,7 @@ class SessionSpeakers:
         locked = locked_segment_ids or set()
         units = self._units
         live = [u.cluster for u in units]
-        final = refine([(u.emb, u.dur) for u in units], live, self.p, [u.segment_id in locked for u in units])
+        final = refine([(u.emb, u.dur) for u in units], live, self.p, [self._target(u) in locked for u in units])
         # map final clusters -> live visible numbers by shared duration (greedy one-to-one)
         share: dict[tuple[int, int], float] = {}
         for u, f in zip(units, final):
@@ -376,9 +386,10 @@ class SessionSpeakers:
         change: dict[str, bool] = {}
         chosen: dict[str, int | None] = {}
         for u, f in zip(units, final):
-            change[u.segment_id] = change.get(u.segment_id, False) or not u.first
-            if chosen.get(u.segment_id) is None:
-                chosen[u.segment_id] = f
+            target = self._target(u)
+            change[target] = False if u.side is not None and u.segment_id in self._split_pairs else change.get(target, False) or not u.first
+            if chosen.get(target) is None:
+                chosen[target] = f
         for seg_id, f in chosen.items():
             if seg_id in locked:
                 continue
@@ -388,6 +399,12 @@ class SessionSpeakers:
                 n = mapping[f]
                 out[seg_id] = LabelResult(remote_key(n), remote_label(n), speaker_change=change[seg_id])
         return out
+
+    def _target(self, u: _Unit) -> str:
+        """The stored line a unit belongs to: the second part of an applied split has its own segment id."""
+        if u.side == 1 and u.segment_id in self._split_pairs:
+            return self._split_pairs[u.segment_id]
+        return u.segment_id
 
     def release(self) -> None:
         """Drop every embedding (call after correct())."""

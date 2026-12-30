@@ -710,6 +710,8 @@ class Orchestrator:
         if not self.repo.insert_segment(first, f"system:{epoch}:{r.result_key}:0"):
             return
         self.repo.insert_segment(second, f"system:{epoch}:{r.result_key}:1")
+        if a.speakers is not None:
+            a.speakers.register_split(first.id, second.id)
         a.final_count += 2
         a.remote_starts[first.id] = start_ms
         a.remote_starts[second.id] = cut.split_ms
@@ -754,6 +756,8 @@ class Orchestrator:
                                        f"{segment_id}:split"):
             return False
         self._note_speaker(a, LabelResult(plan.second_key, plan.second_label), cut.split_ms)
+        if a.speakers is not None:
+            a.speakers.register_split(segment_id, second.id)
         a.remote_starts[second.id] = cut.split_ms
         self.hub.emit("segment.split", session_id, {
             "segment_id": segment_id, "text": cut.first_text, "end_ms": cut.split_ms, "speaker_key": plan.first_key,
