@@ -108,6 +108,7 @@ class ActiveSession:
     remote_starts: dict[str, int] = field(default_factory=dict)  # remote segment id -> start_ms
     speakers_notified: bool = False
     names: NameAnalysis | None = None              # consent-gated meeting-name analysis (RAM only; None when not consented)
+    labels_changed: bool = False                   # stop-time correction moved lines to other speakers
     provider: object = None                        # the speech provider chosen for this session (online or offline)
 
 
@@ -830,7 +831,7 @@ class Orchestrator:
         if a is None or n is None:
             return
         try:
-            await (n.finalize() if final else n.discard())
+            await (n.finalize(labels_changed=a.labels_changed) if final else n.discard())
         except Exception:  # noqa: BLE001
             log.exception("could not finish name analysis")
         a.names = None
@@ -861,6 +862,7 @@ class Orchestrator:
         try:
             await asyncio.to_thread(sp.close)
             if correct and not sp.failed:
+                before = {s.id: s.speaker_key for s in self.repo.list_segments(a.id)[0]} if a.names is not None else None
                 locked = self.repo.locked_segment_ids(a.id)
                 changes = await asyncio.wait_for(asyncio.to_thread(sp.correct, locked), CORRECTION_TIMEOUT_S)
                 for segment_id, res in changes.items():
@@ -871,6 +873,8 @@ class Orchestrator:
                             "speaker": self.repo.speaker_display(a.id, res.key, res.label),
                             "speaker_change": res.speaker_change})
                 self.repo.prune_speakers(a.id)
+                if before is not None:    # did correction move any line to a different speaker? then older name evidence is stale
+                    a.labels_changed = a.labels_changed or any(before.get(s.id) != s.speaker_key for s in self.repo.list_segments(a.id)[0])
         except Exception:
             log.exception("speaker correction failed; keeping live labels")
         finally:

@@ -536,6 +536,7 @@ class Repository:
             ])
         # Notes keep pointing at the same person: references to the removed speaker move to the target. Because
         # the assignments changed after the notes were written, they are flagged for review.
+        self.delete_name_suggestions(session_id)   # clusters changed by hand: meeting-window evidence for the old clusters is stale
         self.rewrite_notes_speaker(session_id, source, target)
         self.mark_notes_review(session_id, "Speakers were merged after these notes were written. Check owners and attributions.")
         return summary
@@ -583,6 +584,7 @@ class Repository:
                 if left == 0:
                     statements.append(("DELETE FROM session_speakers WHERE session_id = ? AND speaker_key = ?", (session_id, old)))
             self._tx([*statements, *self._log_statements(session_id, summary, snap)])
+        self.delete_name_suggestions(session_id)   # clusters changed by hand: meeting-window evidence for the old clusters is stale
         self.mark_notes_review(session_id, "A line was given to a different speaker after these notes were written. Check owners and attributions.")
         return summary
 
@@ -607,6 +609,7 @@ class Repository:
             statements.append(("DELETE FROM speaker_edits WHERE id = ?", (edit["id"],)))
             self._tx(statements)
         if not edit["summary"].startswith(("Renamed ", "Removed the name")):  # renames never change who said what
+            self.delete_name_suggestions(session_id)
             self.mark_notes_review(session_id, "A speaker change was undone after these notes were written. Check owners and attributions.")
         return edit["summary"]
 

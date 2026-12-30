@@ -227,6 +227,10 @@ export interface NamesStatus {
   message: string;
   suggestions: number;
   dropped: number;
+  /** Suggestions offered earlier and withdrawn because newer evidence disagreed. */
+  withdrawn?: number;
+  /** Names with evidence that are deliberately not suggested because the meeting window cannot confirm they are unique. */
+  withheld?: number;
   reading: boolean;
 }
 
@@ -280,7 +284,9 @@ export interface NameSuggestion {
   names: string[];
   /** "meeting_window" suggestions come from repeated, matching evidence in the chosen meeting window (aggregates only). */
   source?: "introduction" | "meeting_window";
-  evidence?: { tier?: string; confidence?: string; units?: number; seconds?: number; groups?: number; kinds?: string[] };
+  /** Identifies the name shown; sent back on accept and dismiss so a changed or withdrawn suggestion cannot be applied by mistake. */
+  name_key?: string;
+  evidence?: { tier?: string; confidence?: string; units?: number; seconds?: number; groups?: number; kinds?: string[]; revision?: number };
 }
 /** Offline transcription (Phase 2): optional component and local model pack. */
 export interface OfflineInfo {
@@ -470,8 +476,9 @@ export interface VinxaBridge {
   importOfflineModel(): Promise<IpcResult<OfflineInfo | null>>;
   removeOfflineModel(): Promise<IpcResult<OfflineInfo>>;
   listSpeakerSuggestions(id: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
-  acceptSpeakerSuggestion(id: string, segmentId: string, name?: string): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
-  dismissSpeakerSuggestion(id: string, segmentId: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
+  /** `expected` = the `name_key` that was shown; meeting-window suggestions are refused (SUGGESTION_STALE) if they changed since. */
+  acceptSpeakerSuggestion(id: string, segmentId: string, name?: string, expected?: string): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
+  dismissSpeakerSuggestion(id: string, segmentId: string, expected?: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
   /** Write the notes again. Sends the transcript text to the notes provider again; the caller must have asked the user first. */
   regenerateNotes(id: string): Promise<IpcResult<{ session_id: string }>>;
   onPush(listener: (msg: MainPush) => void): () => void;

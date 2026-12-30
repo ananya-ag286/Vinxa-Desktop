@@ -31,7 +31,7 @@ from .errors import ApiError, not_found
 from .events import EventHub
 from .models import (ConsentRequest, EmptyBody, ModelDownloadRequest, RenameRequest, RestartAudioRequest,
                      SegmentSpeakerRequest, SessionCommand, SettingsPatch, SpeakerMergeRequest, SpeakerRenameRequest,
-                     StartRequest, OfflineImportRequest, RegenerateNotesRequest, SuggestionAcceptRequest)
+                     StartRequest, OfflineImportRequest, RegenerateNotesRequest, SuggestionAcceptRequest, SuggestionDismissRequest)
 from .speakers.introductions import suggest as suggest_names
 from .notes.generator import NotesProvider, OpenAICompatibleProvider
 from .notes.service import NotesService
@@ -565,7 +565,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             out.append({"segment_id": f"mw:{r['speaker_key']}", "speaker_key": r["speaker_key"], "speaker": sp.label, "name": r["name"],
                         "name_key": r["name_key"], "phrase": "", "start_ms": sp.first_ms, "status": r["status"],
                         "names": ev.get("names") or ([r["name"]] if r["name"] else []), "source": "meeting_window",
-                        "evidence": {k: ev.get(k) for k in ("tier", "confidence", "units", "seconds", "groups", "kinds") if k in ev}})
+                        "evidence": {k: ev.get(k) for k in ("tier", "confidence", "units", "seconds", "groups", "kinds", "revision") if k in ev}})
         return out
 
     def _suggestion_payload(session_id: str) -> dict:
@@ -580,14 +580,23 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         _session_or_404(session_id)
         return _suggestion_payload(session_id)
 
+    def _fresh_mw(session_id: str, segment_id: str, expected: str | None) -> dict:
+        """The meeting-window suggestion the user acted on, only if it is still exactly the one they were shown."""
+        if not expected:
+            raise ApiError(422, "INVALID_REQUEST", "Say which name was shown (expected_name_key).")
+        mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
+        if mw is None:
+            raise ApiError(409, "SUGGESTION_STALE", "That suggestion was withdrawn because newer evidence disagreed. Review the list again.")
+        if mw["name_key"] != expected:
+            raise ApiError(409, "SUGGESTION_STALE", "That suggestion changed while you were looking at it. Review the new one.")
+        return mw
+
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/accept")
     async def accept_suggestion(session_id: str, segment_id: str, body: SuggestionAcceptRequest):
         _session_or_404(session_id)
         before = _shown_names(session_id)
         if segment_id.startswith("mw:"):
-            mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
-            if mw is None:
-                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            mw = _fresh_mw(session_id, segment_id, body.expected_name_key)
             if mw["status"] != "suggested":
                 raise ApiError(409, "SUGGESTION_CONFLICT", "The meeting showed different names for this speaker. Rename it yourself.")
             summary = repo.rename_speaker(session_id, mw["speaker_key"], (body.name or mw["name"]).strip())
@@ -603,12 +612,10 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         return {**result, "suggestions": _suggestion_payload(session_id)["items"]}
 
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/dismiss")
-    async def dismiss_suggestion(session_id: str, segment_id: str, _body: EmptyBody = Body(default_factory=EmptyBody)):
+    async def dismiss_suggestion(session_id: str, segment_id: str, body: SuggestionDismissRequest = Body(default_factory=SuggestionDismissRequest)):
         _session_or_404(session_id)
         if segment_id.startswith("mw:"):
-            mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
-            if mw is None:
-                raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
+            mw = _fresh_mw(session_id, segment_id, body.expected_name_key)
             repo.dismiss_suggestion(session_id, segment_id, mw["name_key"])
         else:
             item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)

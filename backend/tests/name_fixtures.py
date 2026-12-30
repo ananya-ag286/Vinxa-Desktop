@@ -38,11 +38,13 @@ class Scenario:
     hidden: tuple[int, ...] = ()          # speakers whose identity is hidden ("Guest")
     dup: bool = False                     # speakers 0 and 1 show the same name
     dup_flagged: bool = True              # the reader reports the duplicate (False: it cannot tell)
+    reports_duplicates: bool = True       # the reader sees the participant list and states how many tiles show each name (False: unknown)
     similar: bool = False                 # speakers 0 and 1 have look-alike names
     pin: float = 0.0                      # share of indicator time stuck on speaker 0
     ind_miss: float = 0.2
     ind_false: float = 0.08
     split: bool = False
+    quiet_dup: bool = False               # speaker 1 (a duplicate-name participant) talks only about 4% of the time
 
 
 @dataclass
@@ -54,6 +56,7 @@ class Meeting:
     duration_ms: int
     scenario: Scenario
     label_of: dict[str, str] = field(default_factory=dict)
+    extra_truth: dict[str, str] = field(default_factory=dict)   # clusters that exist only because a voice was split (they still belong to one person)
 
 
 def _words(rng, lang):
@@ -77,6 +80,13 @@ def _noisy(rng, words, wer):
     return out
 
 
+def _dups(scn: Scenario, who: int):
+    """What the reader says about how many tiles show this participant name: None = it cannot tell (not the same as 1)."""
+    if not scn.reports_duplicates or (scn.dup and not scn.dup_flagged):
+        return None
+    return 2 if (scn.dup and who in (0, 1)) else 1
+
+
 def _ocr(rng, name, p):
     if p <= 0 or rng.random() >= p or len(name) < 4:
         return name
@@ -96,9 +106,13 @@ def build(scn: Scenario, seed: int) -> Meeting:
     key_of = {s: f"remote-{int(perm[s]) + 1}" for s in range(scn.n)}
     shown = [("Guest" if s in scn.hidden else names[s]) for s in range(scn.n)]
     weights = rng.dirichlet(np.ones(scn.n) * 2)
+    if scn.quiet_dup:
+        weights[1] = 0.04
+        weights = weights / weights.sum()
     turns: list[Turn] = []
     obs: list[tuple[float, Observation]] = []
     truth: dict[str, str] = {}
+    extra_truth: dict[str, str] = {}
     first: dict[str, int] = {}
     seq = 0
     t, last_end, last_spk, uid = 3.0, 0.0, -1, 0
@@ -123,6 +137,7 @@ def build(scn: Scenario, seed: int) -> Meeting:
                 key, reliable = key_of[s], True
             if scn.split and key == key_of[0] and rng.random() < 0.5:
                 key = f"remote-{scn.n + 1}"
+                extra_truth[key] = names[s]
             uid += 1
             turns.append(Turn(f"s{uid}", key, int(a * 1000), int(b * 1000), " ".join(_noisy(rng, words, scn.ours_wer)), reliable))
             first.setdefault(key_of[s], int(a * 1000))
@@ -141,7 +156,7 @@ def build(scn: Scenario, seed: int) -> Meeting:
                     arrival = when + rng.uniform(0.0, scn.delay_max_s)
                     obs.append((arrival, Observation(name, "caption", " ".join(part), int(when * 1000),
                                                      participant_id=f"p{s}" if not (scn.dup and not scn.dup_flagged) else None,
-                                                     duplicates=2 if (scn.dup and scn.dup_flagged and s in (0, 1)) else 1, seq=seq)))
+                                                     duplicates=_dups(scn, s), seq=seq)))
             last_end, last_spk = b, s
             start = b + rng.uniform(0.4, 1.2)
         t = max(t, last_end) + rng.uniform(0.5, 2.5)
@@ -164,18 +179,34 @@ def build(scn: Scenario, seed: int) -> Meeting:
                 who = 0
             seq += 1
             obs.append((float(g) + rng.uniform(0.0, 0.6), Observation(shown[who], "speaking", None, int(g * 1000),
-                                                                      participant_id=f"p{who}", seq=seq,
-                                                                      duplicates=2 if (scn.dup and scn.dup_flagged and who in (0, 1)) else 1)))
+                                                                      participant_id=(f"p{who}" if not (scn.dup and not scn.dup_flagged) else None), seq=seq,
+                                                                      duplicates=_dups(scn, who))))
     obs.sort(key=lambda x: x[0])
-    return Meeting(turns, obs, truth, first, int(end_s * 1000), scn)
+    return Meeting(turns, obs, truth, first, int(end_s * 1000), scn, extra_truth=extra_truth)
 
 
-def simulate(m: Meeting, policy, step_s: float = 10.0, label_delay_s: float = 1.5, with_final: bool = False):
-    """Replay a meeting through the real engine. Returns {cluster key: (suggested name, session ms of the first suggestion)}."""
+def _dup_keys(m: Meeting) -> set[str]:
+    from app.names.normalize import clean_name
+    ks = [clean_name(n).key for n in m.truth.values() if clean_name(n)]
+    return {k for k in ks if ks.count(k) > 1}
+
+
+def is_wrong(m: Meeting, key: str, name: str) -> bool:
+    """A suggestion is wrong when the cluster's true name differs, or when the name belongs to more than one participant (ambiguous)."""
+    from app.names.normalize import clean_name
+    g, tk = clean_name(name), clean_name(m.truth.get(key) or m.extra_truth.get(key, ""))
+    return g is None or tk is None or g.key != tk.key or tk.key in _dup_keys(m)
+
+
+def simulate(m: Meeting, policy, step_s: float = 10.0, label_delay_s: float = 1.5, with_final: bool = False, with_exposure: bool = False):
+    """Replay a meeting through the real engine. Returns {cluster key: (suggested name, session ms of the first suggestion)}.
+    with_final adds what the user is left with at the end; with_exposure adds (seconds during which at least one WRONG suggestion
+    was visible, number of withdrawals) measured over the whole meeting, not just at its end."""
     from app.names.engine import NameEngine
     eng = NameEngine(policy)
     out: dict[str, tuple[str, int]] = {}
     final: dict[str, tuple[str, int]] = {}
+    exposure, withdrawn = 0.0, 0
     i, t = 0, step_s
     ordered = sorted(m.turns, key=lambda x: x.end_ms)
     while t <= m.duration_ms / 1000 + 30:
@@ -185,9 +216,14 @@ def simulate(m: Meeting, policy, step_s: float = 10.0, label_delay_s: float = 1.
         known = [x for x in ordered if x.end_ms / 1000 + label_delay_s <= t]
         res = eng.evaluate(int(t * 1000), known)
         final = {s.speaker_key: (s.name, int(t * 1000)) for s in res.suggestions}      # what the user sees at the end
+        withdrawn += len(res.withdrawn)
+        if any(is_wrong(m, s.speaker_key, s.name) for s in res.suggestions):
+            exposure += step_s
         for s in res.suggestions:
             out.setdefault(s.speaker_key, (s.name, int(t * 1000)))
         t += step_s
+    if with_exposure:
+        return out, final, exposure, withdrawn
     return (out, final) if with_final else out
 
 

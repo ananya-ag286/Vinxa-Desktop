@@ -54,6 +54,7 @@ def test_captions_flow_through_the_reader_to_aggregated_suggestions_only():
     assert {r["name"] for r in rows} == {"Rahul Sharma", "Priya Nair"}
     for r in rows:
         assert set(r) == {"speaker_key", "name_key", "name", "status", "evidence"}
+        assert isinstance(r['evidence']['revision'], int) and r['evidence']['revision'] >= 1      # lets the UI refuse a card that changed since
         assert "text" not in r["evidence"] and all(isinstance(v, (int, float, str, bool, list)) for v in r["evidence"].values())
     assert rd.closed >= 1 and a.state == "stopped" and not a.engine._pending and not a.engine._text and not a._inbox
     assert any(t == "speaker.suggestions" for t, _ in events)

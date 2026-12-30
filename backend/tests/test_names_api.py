@@ -57,7 +57,7 @@ def start(client, names=True, window=True):
     return client.post(f"{U}/recording/start", json=body)
 
 
-def speak(client, devices, repo, clk, win, sid, who, text, name, caption=True, dur=4.0, step=5.0):
+def speak(client, devices, repo, clk, win, sid, who, text, name, caption=True, dur=4.0, step=5.0, dups=1):
     """One remote utterance by cluster `who` (1-based) with a caption that the platform shows `name` for."""
     orch = client.app.state.orch
     start_ms = orch._elapsed_ms()
@@ -65,15 +65,15 @@ def speak(client, devices, repo, clk, win, sid, who, text, name, caption=True, d
     repo.insert_segment(Segment(id=f"seg-{start_ms}-{who}", session_id=sid, source="system", speaker=repo.speaker_display(sid, f"remote-{who}", f"Remote {who}"), stream_epoch=1,
                                 start_ms=start_ms, end_ms=start_ms + int(dur * 1000), text=text, speaker_key=f"remote-{who}"), f"k{start_ms}{who}")
     if caption:
-        win.say(name, text + " zzcaptionmarker", start_ms + 1500)
+        win.say(name, text + " zzcaptionmarker", start_ms + 1500, duplicates=dups)
     clk.extra += step
     devices.captures["mic"].push(0.1, value=0)          # keeps the microphone watchdog satisfied while the test clock jumps
     time.sleep(0.3)
 
 
-def meeting(client, devices, repo, clk, win, sid, n=10, names=("Rahul Sharma", "Priya Nair")):
+def meeting(client, devices, repo, clk, win, sid, n=10, names=("Rahul Sharma", "Priya Nair"), dups=1):
     for i in range(n):
-        speak(client, devices, repo, clk, win, sid, i % 2 + 1, SENT[i % len(SENT)] + f" item{i}x", names[i % 2], step=5.0)
+        speak(client, devices, repo, clk, win, sid, i % 2 + 1, SENT[i % len(SENT)] + f" item{i}x", names[i % 2], step=5.0, dups=dups)
 
 
 def suggestions(client, sid):
@@ -82,6 +82,17 @@ def suggestions(client, sid):
 
 def mw(client, sid):
     return [x for x in suggestions(client, sid) if x.get("source") == "meeting_window"]
+
+
+def accept(client, sid, n, name=None):
+    """Accept the meeting-window suggestion for remote-n exactly as the UI does: with the key of the name that was shown."""
+    item = next(x for x in mw(client, sid) if x["speaker_key"] == f"remote-{n}")
+    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/accept", json={"expected_name_key": item["name_key"], **({"name": name} if name else {})})
+
+
+def dismiss(client, sid, n):
+    item = next(x for x in mw(client, sid) if x["speaker_key"] == f"remote-{n}")
+    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/dismiss", json={"expected_name_key": item["name_key"]})
 
 
 def stop(client, sid):
@@ -139,7 +150,7 @@ def test_captions_produce_a_suggestion_that_the_user_accepts_live(harness):
     assert got["remote-1"]["segment_id"] == "mw:remote-1" and got["remote-1"]["phrase"] == "" and got["remote-1"]["evidence"]["tier"] in "ABC"
     assert not any(s.speaker == "Rahul Sharma" for s in repo.list_segments(sid)[0])            # suggested, never applied by itself
     events.clear()
-    r = client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1/accept", json={})
+    r = accept(client, sid, 1)
     assert r.status_code == 200, r.text
     assert all(s.speaker == "Rahul Sharma" for s in repo.list_segments(sid)[0] if s.speaker_key == "remote-1")
     assert any(t == "speaker.renamed" and p["speaker_key"] == "remote-1" and p["speaker"] == "Rahul Sharma" and p["display_name"] == "Rahul Sharma"
@@ -154,9 +165,9 @@ def test_edit_before_accept_uses_the_users_spelling_and_dismiss_is_remembered(ha
     sid = start(client).json()["session_id"]
     meeting(client, devices, repo, clk, win, sid)
     assert wait_for(lambda: len(mw(client, sid)) == 2, timeout=6)
-    r = client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1/accept", json={"name": "Rahul S."})
+    r = accept(client, sid, 1, "Rahul S.")
     assert r.status_code == 200 and any(s.speaker == "Rahul S." for s in repo.list_segments(sid)[0])
-    assert client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-2/dismiss", json={}).status_code == 200
+    assert dismiss(client, sid, 2).status_code == 200
     meeting(client, devices, repo, clk, win, sid, n=6)
     assert mw(client, sid) == []                                              # dismissed for this speaker and name, even though evidence continues
     stop(client, sid)
@@ -377,3 +388,76 @@ def test_speech_providers_only_receive_audio_and_the_names_package_has_no_networ
     import inspect
     assert "name" not in inspect.signature(base.SttStream.feed).parameters
     assert "name" not in " ".join(inspect.signature(base.SttProvider.create_stream).parameters)
+
+
+# ------------------------------------------------------------------ Phase 3.2 part 1: duplicate-name safety through the application
+def test_a_reader_that_cannot_tell_whether_names_are_unique_never_gets_a_suggestion(harness):
+    client, devices, repo, win, reader, clk, events = setup(harness)
+    sid = start(client).json()["session_id"]
+    meeting(client, devices, repo, clk, win, sid, n=14, dups=None)                  # strong, clean evidence, uniqueness unknown
+    time.sleep(0.6)
+    assert mw(client, sid) == [] and repo.list_name_suggestions(sid) == []
+    assert wait_for(lambda: client.get(f"{U}/recording/names").json()["withheld"] == 2, timeout=4)    # the user is told, not left guessing
+    assert {s.speaker for s in repo.list_segments(sid)[0]} == {"Remote 1", "Remote 2"}
+    stop(client, sid)
+
+
+def test_a_namesake_who_appears_later_withdraws_the_suggestion_and_a_stale_accept_is_refused(harness):
+    client, devices, repo, win, reader, clk, events = setup(harness)
+    sid = start(client).json()["session_id"]
+    meeting(client, devices, repo, clk, win, sid, n=10)
+    assert wait_for(lambda: len(mw(client, sid)) == 2, timeout=6)
+    shown = next(x for x in mw(client, sid) if x["speaker_key"] == "remote-1")
+    events.clear()
+    for i in range(6):                                           # a third voice joins and is captioned with the same name, and the reader now reports it
+        speak(client, devices, repo, clk, win, sid, 3, SENT[(i + 3) % len(SENT)] + f" third{i}z", "Rahul Sharma", dups=2)
+    assert wait_for(lambda: not any(x["speaker_key"] == "remote-1" for x in mw(client, sid)), timeout=6)
+    assert any(t == "speaker.suggestions" for t, _ in events)
+    assert client.get(f"{U}/recording/names").json()["withdrawn"] >= 1
+    r = client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1/accept", json={"expected_name_key": shown["name_key"]})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "SUGGESTION_STALE"          # the user still had the old card open
+    assert {s.speaker for s in repo.list_segments(sid)[0] if s.speaker_key == "remote-1"} == {"Remote 1"}
+    stop(client, sid)
+
+
+def test_accept_and_dismiss_need_the_shown_name_and_refuse_a_changed_one(harness):
+    client, devices, repo, win, reader, clk, events = setup(harness)
+    sid = start(client).json()["session_id"]
+    meeting(client, devices, repo, clk, win, sid)
+    assert wait_for(lambda: len(mw(client, sid)) == 2, timeout=6)
+    base = f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1"
+    assert client.post(f"{base}/accept", json={}).status_code == 422                          # no name shown: refused, nothing applied
+    r = client.post(f"{base}/accept", json={"expected_name_key": "somebody else"})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "SUGGESTION_STALE"
+    assert client.post(f"{base}/dismiss", json={"expected_name_key": "somebody else"}).status_code == 409
+    assert client.post(f"{base}/dismiss", json={}).status_code == 422
+    assert not any(s.name_confirmed for s in repo.list_speakers(sid)) and len(mw(client, sid)) == 2          # nothing changed
+    assert accept(client, sid, 1).status_code == 200
+    stop(client, sid)
+
+
+def test_suggestions_for_an_ended_analysis_are_dropped_when_stop_time_correction_moved_lines(harness):
+    client, devices, repo, win, reader, clk, events = setup(harness)
+    sid = start(client).json()["session_id"]
+    meeting(client, devices, repo, clk, win, sid)
+    assert wait_for(lambda: len(mw(client, sid)) == 2, timeout=6)
+    win.open = False                                                                           # the window closes: the suggestions were made for the live labels
+    assert wait_for(lambda: client.get(f"{U}/recording/names").json()["state"] == "window_closed", timeout=3)
+    assert len(mw(client, sid)) == 2
+    client.app.state.orch.active.labels_changed = True                                         # stop-time correction then relabels lines
+    stop(client, sid)
+    assert repo.list_name_suggestions(sid) == [] and mw(client, sid) == []
+
+
+def test_manual_merge_or_reassignment_invalidates_meeting_window_suggestions(harness):
+    client, devices, repo, win, reader, clk, events = setup(harness)
+    sid = _seed_named(repo)
+    rows = [{"speaker_key": "remote-2", "name_key": "priya nair", "name": "Priya Nair", "status": "suggested", "evidence": {"tier": "A"}}]
+    repo.replace_name_suggestions(sid, rows)
+    repo.rename_speaker(sid, "remote-1", None)
+    assert len(repo.list_name_suggestions(sid)) == 1                                           # renaming does not change who said what
+    repo.reassign_segment(sid, "a2", "remote-2")
+    assert repo.list_name_suggestions(sid) == []
+    repo.replace_name_suggestions(sid, rows)
+    repo.merge_speakers(sid, "remote-1", "remote-2")
+    assert repo.list_name_suggestions(sid) == []

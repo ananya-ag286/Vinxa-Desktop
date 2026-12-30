@@ -10,7 +10,9 @@ Observation contract:
 - `caption`: a caption line, `name` is the speaker the platform shows, `text` the caption text (may be a growing partial line).
 - `speaking`: heartbeat, at most one per 500 ms while the participant is shown as speaking; no text.
 - `border`: like `speaking` but derived from a visual highlight (weaker).
-- `t_ms` is session time (the same clock as transcript segments). Readers that cannot tell leave it None and the session
+- duplicates is 1 only when the reader has seen the participant list and exactly one tile shows the name; 2 or more means a duplicate;
+  None means unknown. Unknown is treated as uncertainty by the engine: such a name is withheld or needs an explicit review.
+- 	_ms is session time (the same clock as transcript segments). Readers that cannot tell leave it None and the session
   stamps the arrival time.
 """
 from __future__ import annotations
@@ -35,6 +37,9 @@ class ReaderCapabilities:
     provides_text: bool = False
     provides_participant_ids: bool = False
     provides_speaking_state: bool = False
+    # True only if the reader sees the whole participant list and sets Observation.duplicates for every name. A reader that cannot
+    # tell must say so: an unknown duplicate state is NEVER treated as proof that a name is unique.
+    reports_duplicates: bool = False
     verified: bool = False              # True only after the supervised platform test passed
 
 
@@ -52,7 +57,7 @@ class Observation:
     text: str | None = None
     t_ms: int | None = None
     participant_id: str | None = None   # a stable id for the tile/participant when the application exposes one
-    duplicates: int = 1                 # how many tiles currently show this exact name
+    duplicates: int | None = None       # how many tiles currently show this exact name; None = the reader cannot tell (uncertain, not unique)
     is_self: bool = False               # the application marks this as the user's own tile
     seq: int = field(default=0, compare=False)
 

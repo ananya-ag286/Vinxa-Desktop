@@ -57,8 +57,8 @@ const bridge: VinxaBridge = {
   importOfflineModel: () => call(IPC.importOfflineModel),
   removeOfflineModel: () => call(IPC.removeOfflineModel),
   listSpeakerSuggestions: (id) => call(IPC.listSpeakerSuggestions, id),
-  acceptSpeakerSuggestion: (id, segmentId, name) => call(IPC.acceptSpeakerSuggestion, id, segmentId, name),
-  dismissSpeakerSuggestion: (id, segmentId) => call(IPC.dismissSpeakerSuggestion, id, segmentId),
+  acceptSpeakerSuggestion: (id, segmentId, name, expected) => call(IPC.acceptSpeakerSuggestion, id, segmentId, name, expected),
+  dismissSpeakerSuggestion: (id, segmentId, expected) => call(IPC.dismissSpeakerSuggestion, id, segmentId, expected),
   regenerateNotes: (id) => call(IPC.regenerateNotes, id),
   onPush: (listener) => {
     const handler = (_e: IpcRendererEvent, msg: MainPush) => listener(msg);

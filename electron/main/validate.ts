@@ -41,6 +41,17 @@ export function speakerKey(v: unknown, allow: { unknown?: boolean; fresh?: boole
   }
   return v;
 }
+/** A name-suggestion id: a transcript line id (introduction suggestions) or `mw:remote-N` (meeting-window suggestions). */
+export function suggestionId(v: unknown): string {
+  if (typeof v === "string" && (ID_RE.test(v) || /^mw:remote-\d{1,3}$/.test(v))) return v;
+  throw new InvalidInput("Invalid suggestion.");
+}
+/** The key of the name the user was shown; the backend refuses to apply a suggestion that is no longer that one. */
+export function nameKey(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string" || v.length === 0 || v.length > 80) throw new InvalidInput("Invalid suggestion.");
+  return v;
+}
 export function segmentId(v: unknown): string {
   if (typeof v !== "string" || !ID_RE.test(v)) throw new InvalidInput("Invalid line.");
   return v;

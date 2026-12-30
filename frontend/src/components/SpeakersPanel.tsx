@@ -71,6 +71,11 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
     }
   };
 
+  // Meeting-window suggestions carry the key of the name that was shown; the backend refuses them if they changed or were withdrawn.
+  const accept = (s: NameSuggestion, name?: string) => call(s.name_key ? bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, name, s.name_key)
+    : name ? bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, name) : bridge().acceptSpeakerSuggestion(sessionId, s.segment_id));
+  const dismiss = (s: NameSuggestion) => call(s.name_key ? bridge().dismissSpeakerSuggestion(sessionId, s.segment_id, s.name_key)
+    : bridge().dismissSpeakerSuggestion(sessionId, s.segment_id));
   const respond = async (what: string, fn: () => Promise<{ items: NameSuggestion[] } | (SpeakerList & { suggestions: NameSuggestion[] })>) => {
     setBusy(what);
     setError(null);
@@ -86,6 +91,8 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
       setEditing(null);
     } catch (e) {
       setError(errorMessage(e));
+      setEditing(null);
+      void loadSuggestions();   // a suggestion that was refused as stale is already gone or replaced: show what is current
     } finally {
       setBusy(null);
     }
@@ -149,7 +156,7 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
                   Different names were heard for <strong className="font-semibold">{s.speaker}</strong> ({s.names.join(", ")}). No name is suggested; rename the speaker yourself if you know who it is.
                 </p>
               ) : editing === s.segment_id ? (
-                <form className="flex items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); void respond("accept", () => call(bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, suggestedName.trim() || undefined))); }}>
+                <form className="flex items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); void respond("accept", () => accept(s, suggestedName.trim() || undefined)); }}>
                   <TextInput autoFocus aria-label={`Name for ${s.speaker}`} value={suggestedName} maxLength={60} className="h-8"
                     onChange={(e) => setSuggestedName(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setEditing(null)} />
                   <Button size="sm" type="submit" variant="primary" busy={busy === "accept"}>Use name</Button>
@@ -164,13 +171,13 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
                   {s.status === "suggested" && (
                     <>
                       <Button size="sm" variant="primary" icon={<Check size={12} />} disabled={!!busy} aria-label={`Accept ${s.name} for ${s.speaker}`}
-                        onClick={() => void respond("accept", () => call(bridge().acceptSpeakerSuggestion(sessionId, s.segment_id)))}>Accept</Button>
+                        onClick={() => void respond("accept", () => accept(s))}>Accept</Button>
                       <Button size="sm" icon={<Pencil size={12} />} disabled={!!busy} aria-label={`Edit the name suggested for ${s.speaker}`}
                         onClick={() => { setEditing(s.segment_id); setSuggestedName(s.name); }}>Edit</Button>
                     </>
                   )}
                   <Button size="sm" icon={<X size={12} />} disabled={!!busy} aria-label={`Dismiss the suggestion for ${s.speaker}`}
-                    onClick={() => void respond("dismiss", () => call(bridge().dismissSpeakerSuggestion(sessionId, s.segment_id)))}>Dismiss</Button>
+                    onClick={() => void respond("dismiss", () => dismiss(s))}>Dismiss</Button>
                 </div>
               )}
             </div>

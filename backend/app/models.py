@@ -167,6 +167,13 @@ class RegenerateNotesRequest(Strict):
     confirmed: bool
 class SuggestionAcceptRequest(Strict):
     name: str | None = Field(default=None, max_length=60)
+    # The key of the name the user was shown. Required for meeting-window suggestions: if the suggestion changed or was withdrawn in the
+    # meantime the request is refused (409 SUGGESTION_STALE) instead of applying a name the user never saw.
+    expected_name_key: str | None = Field(default=None, max_length=80)
+
+
+class SuggestionDismissRequest(Strict):
+    expected_name_key: str | None = Field(default=None, max_length=80)
 class ModelDownloadRequest(Strict):
     confirmed: bool
     expected_bytes: int

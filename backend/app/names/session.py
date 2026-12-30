@@ -55,12 +55,16 @@ class NameAnalysis:
         self._count = 0
         self._seq = 0
         self._wiped = False          # evidence discarded: nothing may be evaluated or persisted any more
+        self._withdrawn = 0          # suggestions that were offered and later withdrawn because new evidence disagreed
+        self._held = 0               # names with evidence that are deliberately not suggested (duplicate or unverifiable)
+        self._rev = 0                # changes whenever the set of suggestions changes; the UI sends it back so a stale one cannot be accepted
         self._sink = _Sink(self)
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict:
         return {"state": self.state, "reader": self.reader.capabilities.reader_id, "window_title": self.window.title,
                 "message": self.message, "suggestions": self._count, "dropped": self.dropped,
+                "withdrawn": self._withdrawn, "withheld": self._held,
                 "reading": self.state == "active" and not self._paused}
 
     def _set(self, state: str, message: str = "") -> None:
@@ -104,8 +108,14 @@ class NameAnalysis:
             self._set("stopped", "Name analysis stopped.")
         await self._close_reader()
 
-    async def finalize(self) -> None:
-        """Last evaluation with the final speaker labels, then forget everything."""
+    async def finalize(self, labels_changed: bool = False) -> None:
+        """Last evaluation with the final speaker labels, then forget everything. If the analysis ended earlier (window closed,
+        failure) its suggestions were made for the live labels: when stop-time correction changed any label they are stale and dropped."""
+        if self._wiped and labels_changed and self._count:
+            self._count, self._last_sig = 0, None
+            self._rev += 1
+            self._persist([])
+            self._emit("speaker.suggestions", {"count": 0})
         if self.engine is not None:
             try:
                 await self._evaluate()
@@ -214,9 +224,14 @@ class NameAnalysis:
             result = await asyncio.to_thread(self._run_engine, batch, self._last_eval)
         if result is None or self._wiped:       # consent was withdrawn while the engine was running: persist nothing
             return
-        rows = _rows(result)
+        self._withdrawn += len(result.withdrawn)
+        held = len({h.name for h in result.held if h.reason == "duplicate_unverified"})
+        held_changed, self._held = held != self._held, held
+        rows = _rows(result, self._rev + 1)
         sig = tuple((r["speaker_key"], r["name_key"], r["status"]) for r in rows)
-        if sig != self._last_sig:
+        if sig != self._last_sig or held_changed:
+            if sig != self._last_sig:
+                self._rev += 1
             self._last_sig = sig
             self._count = len(rows)
             self._persist(rows)
@@ -244,11 +259,12 @@ class _Sink:
         self._o._event(kind, message)
 
 
-def _rows(res: EvalResult) -> list[dict]:
+def _rows(res: EvalResult, revision: int = 0) -> list[dict]:
     rows = [{"speaker_key": s.speaker_key, "name_key": s.name_key, "name": s.name, "status": "suggested",
              "evidence": {"tier": s.tier, "confidence": s.confidence, "units": s.units, "seconds": s.mass_s, "groups": s.groups,
-                          "purity": s.purity, "reverse_purity": s.reverse_purity, "kinds": list(s.kinds), "confusable": s.confusable}}
+                          "purity": s.purity, "reverse_purity": s.reverse_purity, "kinds": list(s.kinds), "confusable": s.confusable,
+                          "revision": revision}}
             for s in res.suggestions]
-    rows += [{"speaker_key": c.speaker_key, "name_key": "~conflict", "name": "", "status": "conflict", "evidence": {"names": c.names}}
+    rows += [{"speaker_key": c.speaker_key, "name_key": "~conflict", "name": "", "status": "conflict", "evidence": {"names": c.names, "revision": revision}}
              for c in res.conflicts]
     return rows

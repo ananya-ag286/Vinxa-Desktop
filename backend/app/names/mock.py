@@ -19,7 +19,7 @@ class MockMeetingWindow:
     fail_next_poll: bool = False
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
 
-    def say(self, name: str, text: str, t_ms: int | None = None, *, participant_id: str | None = None, duplicates: int = 1,
+    def say(self, name: str, text: str, t_ms: int | None = None, *, participant_id: str | None = None, duplicates: int | None = 1,
             is_self: bool = False, kind: str = "caption") -> None:
         self.captions.append(Observation(name, kind, text or None, t_ms, participant_id, duplicates, is_self, next(self._seq)))  # type: ignore[arg-type]
 
@@ -31,9 +31,11 @@ class MockMeetingWindow:
 class MockReader:
     """A polling reader over a MockMeetingWindow. `events` records what the session told it (for assertions)."""
     capabilities = ReaderCapabilities("mock", "Mock meeting window", "mock", ("test window",), provides_text=True,
-                                      provides_participant_ids=True, provides_speaking_state=True, verified=False)
+                                      provides_participant_ids=True, provides_speaking_state=True, reports_duplicates=True, verified=False)
 
-    def __init__(self, window: MockMeetingWindow, poll_s: float = 0.02) -> None:
+    def __init__(self, window: MockMeetingWindow, poll_s: float = 0.02, reports_duplicates: bool = True) -> None:
+        self.capabilities = ReaderCapabilities("mock", "Mock meeting window", "mock", ("test window",), provides_text=True, provides_participant_ids=True,
+                                               provides_speaking_state=True, reports_duplicates=reports_duplicates, verified=False)
         self.window, self.poll_s = window, poll_s
         self.opened_with: WindowRef | None = None
         self.opened = 0

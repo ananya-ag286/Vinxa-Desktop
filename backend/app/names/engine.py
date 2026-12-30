@@ -67,9 +67,14 @@ class Policy:
     initial_lag_ms: int = 500
     lag_grid_ms: tuple[int, ...] = (0, 200, 400, 600, 800, 1000, 1200, 1400)
     lag_refresh_ms: int = 30000
+    # What an unknown duplicate state means. "withhold" (default): a name whose uniqueness the reader never confirmed is not suggested,
+    # because a quiet participant with the same name leaves no trace yet. "trust" is the Phase 3.1 behaviour, kept only so the two can be compared.
+    unknown_duplicates: str = "withhold"
 
     @staticmethod
     def preset(name: str) -> "Policy":
+        if name == "adaptive_trust":                      # Phase 3.1 behaviour (unknown duplicate state treated as unique)
+            return Policy(name=name, unknown_duplicates="trust")
         if name == "timing_only":
             return Policy(name=name, use_text=False, adaptive_tiers=False)
         if name == "text_fixed":
@@ -101,9 +106,19 @@ class Conflict:
 
 
 @dataclass
+class Held:
+    """A cluster/name pair that has evidence but is deliberately not suggested, and why."""
+    speaker_key: str
+    name: str
+    reason: str               # "duplicate_unverified" | "duplicate" | "contested" | "turn_conflict"
+
+
+@dataclass
 class EvalResult:
     suggestions: list[Suggestion] = field(default_factory=list)
     conflicts: list[Conflict] = field(default_factory=list)
+    held: list[Held] = field(default_factory=list)
+    withdrawn: list[tuple[str, str]] = field(default_factory=list)   # (speaker_key, name) offered before, no longer valid
     lag_ms: int = 0
     stats: dict = field(default_factory=dict)
 
@@ -113,7 +128,8 @@ class _Name:
     variants: Counter = field(default_factory=Counter)
     ids: set = field(default_factory=set)
     count: int = 0
-    duplicate: bool = False
+    duplicate: bool = False            # sticky: two tiles or two participant ids showed this name
+    dup_state: str = "unknown"         # "unique" (the reader confirmed one tile) | "unknown" (it cannot tell) | "duplicate"
     is_self: bool = False
     last_ms: int = 0
 
@@ -138,6 +154,8 @@ class NameEngine:
         self._timed: set[str] = set()                         # turns whose timing evidence was computed
         self._self_hits: Counter = Counter()                  # name key -> captions that matched the user's own speech
         self._streak: dict[tuple[str, str], tuple[int, int]] = {}
+        self._offered: set[tuple[str, str]] = set()            # pairs suggested at the previous evaluation (to detect withdrawal)
+        self._contested_seen: set[str] = set()                 # names that two clusters have claimed (see hysteresis in evaluate)
         self._lag_at = -10**9
         self.dropped = 0
         self.ingested = 0
@@ -159,8 +177,9 @@ class NameEngine:
         info.is_self = info.is_self or obs.is_self or cn.is_self
         if obs.participant_id:
             info.ids.add(obs.participant_id)
-        if obs.duplicates > 1 or len(info.ids) > 1:
+        if (obs.duplicates or 1) > 1 or len(info.ids) > 1:
             info.duplicate = True
+        info.dup_state = "duplicate" if info.duplicate else ("unique" if obs.duplicates == 1 else "unknown")   # latest report wins; None is not 1
         self.ingested += 1
         queued = False
         if obs.kind == "caption" and obs.text and self.p.use_text:
@@ -183,6 +202,8 @@ class NameEngine:
         self._timed.clear()
         self._self_hits.clear()
         self._streak.clear()
+        self._offered.clear()
+        self._contested_seen.clear()
 
     # ------------------------------------------------------------------ evaluation
     def evaluate(self, now_ms: int, turns: Sequence[Turn], confirmed: Mapping[str, str] | None = None,
@@ -226,15 +247,31 @@ class NameEngine:
         alias = self._aliases()
         confirmed_keys = set(confirmed)
         taken_names = {clean_name(v).key for v in confirmed.values() if clean_name(v)} if confirmed else set()
-        blocked = {nk for nk, i in self._names.items() if i.duplicate or i.is_self} | taken_names
+        # Duplicate visibility per (canonical) name: the worst report of any spelling wins. UNKNOWN IS NOT UNIQUE: a participant who has
+        # not spoken yet leaves no evidence, so "nobody else claimed it" proves nothing when the reader cannot see the participant list.
+        rank = {"unique": 0, "unknown": 1, "duplicate": 2}
+        state: dict[str, str] = {}
+        for nk, info in self._names.items():
+            cn, st = alias.get(nk, nk), ("duplicate" if info.duplicate else info.dup_state)
+            if cn not in state or rank[st] > rank[state[cn]]:
+                state[cn] = st
+        duplicates = {n for n, st in state.items() if st == "duplicate"}
+        unverified = {n for n, st in state.items() if st != "unique"} if p.unknown_duplicates == "withhold" else set()
+        blocked = {alias.get(nk, nk) for nk, i in self._names.items() if i.is_self} | duplicates | taken_names
         for nk, hits in self._self_hits.items():
             if hits >= 1:                      # a caption under this name matched the user's own speech: it is the user
                 blocked.add(nk)
         text_groups: dict[tuple[str, str], list[tuple[int, float]]] = defaultdict(list)
         time_mass: dict[tuple[str, str], float] = defaultdict(float)
         time_turns: dict[tuple[str, str], int] = defaultdict(int)
+        by_turn: dict[str, set[str]] = defaultdict(set)
+        for (sid, nk) in self._text:
+            by_turn[sid].add(alias.get(nk, nk))
+        conflicted_turns = {sid for sid, names in by_turn.items() if len(names) > 1}      # captions named two people for one utterance: no evidence
         for (sid, nk), q in self._text.items():
             t = by_id.get(sid)
+            if sid in conflicted_turns:
+                continue
             if t is not None and t.reliable and t.key.startswith("remote-") and sid not in overlapped:
                 text_groups[(t.key, alias.get(nk, nk))].append((t.start_ms, q))
         for (sid, nk), secs in self._time.items():
@@ -268,12 +305,23 @@ class NameEngine:
         by_name: dict[str, list[float]] = defaultdict(list)
         for (_, n), v in pairs.items():
             by_name[n].append(v["units"])
-        contested = {n for n, us in by_name.items() if len(us) > 1 and sorted(us)[-2] >= 1.5 and sorted(us)[-2] >= 0.10 * max(us)}
+        # Hysteresis: a name that was once contested stays contested until the second claim has clearly faded (half the entry bar), so a
+        # suggestion does not appear, vanish and reappear as noisy labels come and go. Leaving contest is stricter than entering it.
+        contested = {n for n, us in by_name.items() if len(us) > 1 and
+                     (sorted(us)[-2] >= 1.0 and sorted(us)[-2] >= 0.05 * max(us) if n in self._contested_seen
+                      else sorted(us)[-2] >= 1.5 and sorted(us)[-2] >= 0.10 * max(us))}
+        self._contested_seen |= contested
 
         cands: list[Suggestion] = []
         other_names: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        held: list[Held] = []
         for (c, n), v in pairs.items():
-            if c in confirmed_keys or n in blocked or n in contested or (c, n) in dismissed:
+            if c in confirmed_keys or (c, n) in dismissed:
+                continue
+            if n in blocked or n in contested:
+                self._streak.pop((c, n), None)
+                if v["units"] >= 2:
+                    held.append(Held(c, self._display(n, alias), "duplicate" if n in duplicates else ("contested" if n in contested else "excluded")))
                 continue
             other_names[c].append((n, v["units"]))
             purity = v["mass"] / row[c] if row[c] else 0.0
@@ -281,6 +329,10 @@ class NameEngine:
             tier = self._tier(v, purity, rev, n in confusable, cluster_turns.get(c, 0))
             if tier is None:
                 self._streak.pop((c, n), None)
+                continue
+            if n in unverified:
+                self._streak.pop((c, n), None)
+                held.append(Held(c, self._display(n, alias), "duplicate_unverified"))
                 continue
             first_ok, count = self._streak.get((c, n), (now_ms, 0))
             self._streak[(c, n)] = (first_ok, count + 1)
@@ -306,8 +358,13 @@ class NameEngine:
             strong_names = [n for n, u in lst if u >= 2.0]
             if c not in chosen and len(strong_names) >= 2:
                 conflicts.append(Conflict(c, [self._display(n, alias) for n in sorted(strong_names)]))
-        return EvalResult(out, conflicts, self.lag_ms, {"pairs": len(pairs), "pending": len(self._pending), "dropped": self.dropped,
-                                                        "blocked_names": len(blocked)})
+        now_offered = {(s.speaker_key, s.name_key) for s in out}
+        withdrawn = [(c, self._display(n, alias)) for (c, n) in sorted(self._offered - now_offered)
+                     if c not in confirmed_keys and (c, n) not in dismissed]
+        self._offered = now_offered
+        return EvalResult(out, conflicts, held, withdrawn, self.lag_ms,
+                          {"pairs": len(pairs), "pending": len(self._pending), "dropped": self.dropped, "blocked_names": len(blocked),
+                           "conflicted_turns": len(conflicted_turns)})
 
     # ------------------------------------------------------------------ pieces
     def _tier(self, v: dict, purity: float, rev: float, confusable: bool, cluster_turns: int) -> str | None:

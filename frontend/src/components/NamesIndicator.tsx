@@ -55,6 +55,16 @@ export function NamesIndicator({ names, compact = false, dark = false }: { names
           <ShieldOff size={11} aria-hidden /> Withdraw
         </button>
       </span>
+      {!!names.withheld && (
+        <span className="w-full text-[11.5px] opacity-80" data-testid="names-withheld">
+          {names.withheld} {names.withheld === 1 ? "name is" : "names are"} held back: the meeting window cannot confirm that nobody else shares {names.withheld === 1 ? "it" : "them"}.
+        </span>
+      )}
+      {!!names.withdrawn && (
+        <span className="w-full text-[11.5px] opacity-80" data-testid="names-withdrawn">
+          {names.withdrawn} {names.withdrawn === 1 ? "suggestion was" : "suggestions were"} withdrawn because newer evidence disagreed.
+        </span>
+      )}
       {error && <span role="alert" className="w-full text-[11.5px] font-medium text-rec">{error}</span>}
     </div>
   );

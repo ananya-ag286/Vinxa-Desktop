@@ -109,6 +109,18 @@ describe("persistent indicator and its two independent controls", () => {
     expect(b.revokeNames).toHaveBeenCalledTimes(1);
   });
 
+  it("tells the user when names are held back or suggestions were withdrawn", () => {
+    render(<NamesIndicator names={status({ withheld: 2, withdrawn: 1 })} />);
+    expect(screen.getByTestId("names-withheld")).toHaveTextContent(/2 names are held back: the meeting window cannot confirm that nobody else shares them/);
+    expect(screen.getByTestId("names-withdrawn")).toHaveTextContent(/1 suggestion was withdrawn because newer evidence disagreed/);
+  });
+
+  it("tells the user when names are held back or suggestions were withdrawn", () => {
+    render(<NamesIndicator names={status({ withheld: 2, withdrawn: 1 })} />);
+    expect(screen.getByTestId("names-withheld")).toHaveTextContent(/2 names are held back: the meeting window cannot confirm that nobody else shares them/);
+    expect(screen.getByTestId("names-withdrawn")).toHaveTextContent(/1 suggestion was withdrawn because newer evidence disagreed/);
+  });
+
   it("shows a paused state, an ended message, and nothing when off", () => {
     const { rerender, container } = render(<NamesIndicator names={status({ state: "suspended", message: "The window changed." })} />);
     expect(screen.getByText(/Reading names is paused/)).toBeInTheDocument();
@@ -126,7 +138,7 @@ describe("live speaker panel", () => {
     { speaker_key: "remote-2", label: "Remote 2", display_name: null, name_confirmed: false, color_index: 1, first_ms: 5000, segment_count: 2, speech_ms: 6000, editable: true }],
     undo: { available: false, summary: null } };
   const suggestion = { segment_id: "mw:remote-1", speaker_key: "remote-1", speaker: "Remote 1", name: "Rahul Sharma", phrase: "", start_ms: 0,
-    status: "suggested", names: ["Rahul Sharma"], source: "meeting_window", evidence: { tier: "A", units: 3, kinds: ["text"] } };
+    status: "suggested", names: ["Rahul Sharma"], source: "meeting_window", name_key: "rahul sharma", evidence: { tier: "A", units: 3, kinds: ["text"], revision: 4 } };
   beforeEach(() => {
     b = { listSessionSpeakers: vi.fn(() => ok(list)), listSpeakerSuggestions: vi.fn(() => ok({ items: [suggestion] })),
       acceptSpeakerSuggestion: vi.fn(() => ok({ ...list, suggestions: [] })), dismissSpeakerSuggestion: vi.fn(() => ok({ items: [] })),
@@ -143,7 +155,7 @@ describe("live speaker panel", () => {
     expect(screen.queryByText(/Click a speaker name in the transcript/)).toBeNull();
     expect(b.acceptSpeakerSuggestion).not.toHaveBeenCalled();                      // nothing is applied by itself
     await userEvent.click(screen.getByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
-    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1");
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", undefined, "rahul sharma");     // carries the name that was shown
   });
 
   it("Edit sends the user's own spelling and Dismiss is available", async () => {
@@ -153,7 +165,48 @@ describe("live speaker panel", () => {
     await userEvent.clear(field);
     await userEvent.type(field, "Rahul S.");
     await userEvent.click(screen.getByRole("button", { name: "Use name" }));
-    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "Rahul S.");
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "Rahul S.", "rahul sharma");
+  });
+
+  it("a suggestion that went stale is refused by the backend: nothing is applied and the list is refreshed", async () => {
+    b.acceptSpeakerSuggestion = vi.fn(() => Promise.resolve({ ok: false as const, error: { code: "SUGGESTION_STALE", message: "That suggestion was withdrawn because newer evidence disagreed. Review the list again.", retryable: false, request_id: null } }));
+    window.vinxa = b as unknown as VinxaBridge;
+    render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    expect(await screen.findByText(/withdrawn because newer evidence disagreed/)).toBeInTheDocument();
+    await waitFor(() => expect(b.listSpeakerSuggestions!.mock.calls.length).toBeGreaterThanOrEqual(2));      // refreshed after the refusal
+  });
+
+  it("introduction suggestions are unchanged: no expected key is sent", async () => {
+    b.listSpeakerSuggestions = vi.fn(() => ok({ items: [{ ...suggestion, segment_id: "11111111-1111-1111-1111-111111111111", source: "introduction", name_key: undefined, phrase: "I am Rahul", evidence: undefined }] }));
+    window.vinxa = b as unknown as VinxaBridge;
+    render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "11111111-1111-1111-1111-111111111111");
+  });
+
+  it("Dismiss is remembered by the backend, not applied, and names the card that was shown", async () => {
+    render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Dismiss the suggestion for Remote 1/ }));
+    expect(b.dismissSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "rahul sharma");
+    expect(b.acceptSpeakerSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("a suggestion that went stale is refused by the backend: nothing is applied and the list is refreshed", async () => {
+    b.acceptSpeakerSuggestion = vi.fn(() => Promise.resolve({ ok: false as const, error: { code: "SUGGESTION_STALE", message: "That suggestion was withdrawn because newer evidence disagreed. Review the list again.", retryable: false, request_id: null } }));
+    window.vinxa = b as unknown as VinxaBridge;
+    render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    expect(await screen.findByText(/withdrawn because newer evidence disagreed/)).toBeInTheDocument();
+    await waitFor(() => expect(b.listSpeakerSuggestions!.mock.calls.length).toBeGreaterThanOrEqual(2));      // refreshed after the refusal
+  });
+
+  it("introduction suggestions are unchanged: no expected key is sent", async () => {
+    b.listSpeakerSuggestions = vi.fn(() => ok({ items: [{ ...suggestion, segment_id: "11111111-1111-1111-1111-111111111111", source: "introduction", name_key: undefined, phrase: "I am Rahul", evidence: undefined }] }));
+    window.vinxa = b as unknown as VinxaBridge;
+    render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "11111111-1111-1111-1111-111111111111");
   });
 
   it("reloads when the live refresh key changes (a rename or new suggestion elsewhere)", async () => {
