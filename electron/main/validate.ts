@@ -43,13 +43,14 @@ export function speakerKey(v: unknown, allow: { unknown?: boolean; fresh?: boole
 }
 /** A name-suggestion id: a transcript line id (introduction suggestions) or `mw:remote-N` (meeting-window suggestions). */
 export function suggestionId(v: unknown): string {
-  if (typeof v === "string" && (ID_RE.test(v) || /^mw:remote-\d{1,3}$/.test(v))) return v;
+  if (typeof v === "string" && (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(v) || /^mw:remote-[1-9]\d{0,2}$/.test(v))) return v;
   throw new InvalidInput("Invalid suggestion.");
 }
 /** The key of the name the user was shown; the backend refuses to apply a suggestion that is no longer that one. */
 export function nameKey(v: unknown): string | undefined {
   if (v === undefined || v === null) return undefined;
-  if (typeof v !== "string" || v.length === 0 || v.length > 80) throw new InvalidInput("Invalid suggestion.");
+  if (typeof v !== "string" || [...v].length > 80 ||
+      !/^(?:~conflict|[\p{L}\p{N}\u0900-\u097f]+(?: [\p{L}\p{N}\u0900-\u097f]+)*)$/u.test(v)) throw new InvalidInput("Invalid suggestion.");
   return v;
 }
 export function segmentId(v: unknown): string {

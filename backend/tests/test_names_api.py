@@ -87,12 +87,12 @@ def mw(client, sid):
 def accept(client, sid, n, name=None):
     """Accept the meeting-window suggestion for remote-n exactly as the UI does: with the key of the name that was shown."""
     item = next(x for x in mw(client, sid) if x["speaker_key"] == f"remote-{n}")
-    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/accept", json={"expected_name_key": item["name_key"], **({"name": name} if name else {})})
+    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/accept", json={"expected_name_key": item["name_key"], "expected_revision": item["evidence"]["revision"], **({"name": name} if name else {})})
 
 
 def dismiss(client, sid, n):
     item = next(x for x in mw(client, sid) if x["speaker_key"] == f"remote-{n}")
-    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/dismiss", json={"expected_name_key": item["name_key"]})
+    return client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-{n}/dismiss", json={"expected_name_key": item["name_key"], "expected_revision": item["evidence"]["revision"]})
 
 
 def stop(client, sid):
@@ -414,7 +414,7 @@ def test_a_namesake_who_appears_later_withdraws_the_suggestion_and_a_stale_accep
     assert wait_for(lambda: not any(x["speaker_key"] == "remote-1" for x in mw(client, sid)), timeout=6)
     assert any(t == "speaker.suggestions" for t, _ in events)
     assert client.get(f"{U}/recording/names").json()["withdrawn"] >= 1
-    r = client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1/accept", json={"expected_name_key": shown["name_key"]})
+    r = client.post(f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1/accept", json={"expected_name_key": shown["name_key"], "expected_revision": shown["evidence"]["revision"]})
     assert r.status_code == 409 and r.json()["error"]["code"] == "SUGGESTION_STALE"          # the user still had the old card open
     assert {s.speaker for s in repo.list_segments(sid)[0] if s.speaker_key == "remote-1"} == {"Remote 1"}
     stop(client, sid)
@@ -425,11 +425,12 @@ def test_accept_and_dismiss_need_the_shown_name_and_refuse_a_changed_one(harness
     sid = start(client).json()["session_id"]
     meeting(client, devices, repo, clk, win, sid)
     assert wait_for(lambda: len(mw(client, sid)) == 2, timeout=6)
+    revision = next(x for x in mw(client, sid) if x["speaker_key"] == "remote-1")["evidence"]["revision"]
     base = f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-1"
     assert client.post(f"{base}/accept", json={}).status_code == 422                          # no name shown: refused, nothing applied
-    r = client.post(f"{base}/accept", json={"expected_name_key": "somebody else"})
+    r = client.post(f"{base}/accept", json={"expected_name_key": "somebody else", "expected_revision": revision})
     assert r.status_code == 409 and r.json()["error"]["code"] == "SUGGESTION_STALE"
-    assert client.post(f"{base}/dismiss", json={"expected_name_key": "somebody else"}).status_code == 409
+    assert client.post(f"{base}/dismiss", json={"expected_name_key": "somebody else", "expected_revision": revision}).status_code == 409
     assert client.post(f"{base}/dismiss", json={}).status_code == 422
     assert not any(s.name_confirmed for s in repo.list_speakers(sid)) and len(mw(client, sid)) == 2          # nothing changed
     assert accept(client, sid, 1).status_code == 200
@@ -461,3 +462,43 @@ def test_manual_merge_or_reassignment_invalidates_meeting_window_suggestions(har
     repo.replace_name_suggestions(sid, rows)
     repo.merge_speakers(sid, "remote-1", "remote-2")
     assert repo.list_name_suggestions(sid) == []
+
+def test_card_revision_and_confirmed_name_protection(harness):
+    client, _, repo, *_ = setup(harness)
+    sid = _seed_named(repo)
+    row = {"speaker_key": "remote-2", "name_key": "priya nair", "name": "Priya Nair",
+           "status": "suggested", "evidence": {"revision": 3}}
+    repo.replace_name_suggestions(sid, [row])
+    base = f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-2"
+    old = {"expected_name_key": "priya nair", "expected_revision": 3}
+    for action in ("accept", "dismiss"):
+        for invalid in ({"expected_name_key": "priya nair"}, {"expected_revision": 3},
+                        *({**old, "expected_revision": v} for v in (True, "3", 1.2, 0, -1, 2**53)),
+                        *({**old, "expected_name_key": v} for v in ("", " ", "a\nb", "a/b", "a" * 81, 42))):
+            assert client.post(f"{base}/{action}", json=invalid).status_code == 422
+        assert client.post(f"{base}0x/{action}", json=old).status_code == 422
+    repo.replace_name_suggestions(sid, [])
+    assert client.post(f"{base}/dismiss", json=old).status_code == 409
+    repo.replace_name_suggestions(sid, [{**row, "evidence": {"revision": 5}}])
+    for action in ("accept", "dismiss"):
+        r = client.post(f"{base}/{action}", json=old)
+        assert r.status_code == 409 and r.json()["error"]["code"] == "SUGGESTION_STALE"
+    assert len(mw(client, sid)) == 1
+    fresh = {**old, "expected_revision": 5}
+    assert client.post(f"{base}/accept", json=fresh).status_code == 200
+    assert client.post(f"{base}/accept", json={**fresh, "name": "Another"}).status_code == 409
+    assert any(s.display_name == "Priya Nair" and s.name_confirmed for s in repo.list_speakers(sid))
+    assert client.post(f"{U}/sessions/{sid}/speakers/undo", json={}).status_code == 200
+    assert client.post(f"{base}/accept", json=fresh).status_code == 409
+
+
+def test_conflict_is_dismissible_but_cannot_be_accepted(harness):
+    client, _, repo, *_ = setup(harness)
+    sid = _seed_named(repo)
+    repo.replace_name_suggestions(sid, [{"speaker_key": "remote-2", "name_key": "~conflict", "name": "",
+        "status": "conflict", "evidence": {"revision": 2, "names": ["Priya", "Asha"]}}])
+    base = f"{U}/sessions/{sid}/speakers/suggestions/mw:remote-2"
+    body = {"expected_name_key": "~conflict", "expected_revision": 2}
+    assert client.post(f"{base}/accept", json=body).json()["error"]["code"] == "SUGGESTION_CONFLICT"
+    assert client.post(f"{base}/dismiss", json=body).status_code == 200
+    assert client.post(f"{base}/dismiss", json=body).status_code == 409

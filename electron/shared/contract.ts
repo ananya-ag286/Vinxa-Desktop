@@ -476,9 +476,9 @@ export interface VinxaBridge {
   importOfflineModel(): Promise<IpcResult<OfflineInfo | null>>;
   removeOfflineModel(): Promise<IpcResult<OfflineInfo>>;
   listSpeakerSuggestions(id: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
-  /** `expected` = the `name_key` that was shown; meeting-window suggestions are refused (SUGGESTION_STALE) if they changed since. */
-  acceptSpeakerSuggestion(id: string, segmentId: string, name?: string, expected?: string): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
-  dismissSpeakerSuggestion(id: string, segmentId: string, expected?: string): Promise<IpcResult<{ items: NameSuggestion[] }>>;
+  /** `expected` = the shown `name_key`, paired with its evidence revision; meeting-window suggestions are refused (SUGGESTION_STALE) if they changed since. */
+  acceptSpeakerSuggestion(id: string, segmentId: string, name?: string, expected?: string, revision?: number): Promise<IpcResult<SpeakerList & { suggestions: NameSuggestion[] }>>;
+  dismissSpeakerSuggestion(id: string, segmentId: string, expected?: string, revision?: number): Promise<IpcResult<{ items: NameSuggestion[] }>>;
   /** Write the notes again. Sends the transcript text to the notes provider again; the caller must have asked the user first. */
   regenerateNotes(id: string): Promise<IpcResult<{ session_id: string }>>;
   onPush(listener: (msg: MainPush) => void): () => void;

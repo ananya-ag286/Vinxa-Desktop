@@ -14,6 +14,7 @@ import { Backend, BackendError } from "./backend";
 import { prepareFocusRelease, releaseStuckFocus } from "./focus";
 import { Prefs } from "./prefs";
 import * as v from "./validate";
+import { registerSuggestionActions } from "./suggestions";
 import {
   APP_ORIGIN, createBadgeWindow, createConsentWindow, createMainWindow, createOverlayWindow, placeConsentWindow, resetOverlay,
   type WindowContext,
@@ -547,10 +548,7 @@ function registerIpc() {
     backend.request("POST", `/sessions/${v.sessionId(id)}/segments/${v.segmentId(seg)}/speaker`,
       { speaker_key: v.speakerKey(key, { unknown: true, fresh: true }) }));
   handle(IPC.listSpeakerSuggestions, (id) => backend.request("GET", `/sessions/${v.sessionId(id)}/speakers/suggestions`));
-  handle(IPC.acceptSpeakerSuggestion, (id, seg, name) =>
-    backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/suggestions/${v.segmentId(seg)}/accept`, { name: v.speakerName(name) }));
-  handle(IPC.dismissSpeakerSuggestion, (id, seg) =>
-    backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/suggestions/${v.segmentId(seg)}/dismiss`, {}));
+  registerSuggestionActions(handle, backend);
   // Sends the transcript to the notes provider again; the renderer asks the user to confirm before calling this.
   handle(IPC.regenerateNotes, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/notes/regenerate`, { confirmed: true }));
   handle(IPC.undoSpeakerEdit, (id) => backend.request("POST", `/sessions/${v.sessionId(id)}/speakers/undo`, {}));

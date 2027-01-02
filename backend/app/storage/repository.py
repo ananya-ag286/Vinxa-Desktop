@@ -506,6 +506,8 @@ class Repository:
                 ("UPDATE session_speakers SET display_name = ?, name_confirmed = ? WHERE session_id = ? AND speaker_key = ?",
                  (clean, int(clean is not None), session_id, key)),
                 ("UPDATE segments SET speaker = ? WHERE session_id = ? AND speaker_key = ?", (shown, session_id, key)),
+                # Undoing a confirmation must never resurrect the original actionable card.
+                ("DELETE FROM name_suggestions WHERE session_id = ? AND speaker_key = ?", (session_id, key)),
                 *self._log_statements(session_id, summary, snap),
             ])
         return summary

@@ -57,6 +57,8 @@ class NameAnalysis:
         self._wiped = False          # evidence discarded: nothing may be evaluated or persisted any more
         self._withdrawn = 0          # suggestions that were offered and later withdrawn because new evidence disagreed
         self._held = 0               # names with evidence that are deliberately not suggested (duplicate or unverifiable)
+        self._context_generation = 0
+        self._revoking = False
         self._rev = 0                # changes whenever the set of suggestions changes; the UI sends it back so a stale one cannot be accepted
         self._sink = _Sink(self)
 
@@ -111,7 +113,7 @@ class NameAnalysis:
     async def finalize(self, labels_changed: bool = False) -> None:
         """Last evaluation with the final speaker labels, then forget everything. If the analysis ended earlier (window closed,
         failure) its suggestions were made for the live labels: when stop-time correction changed any label they are stale and dropped."""
-        if self._wiped and labels_changed and self._count:
+        if labels_changed and self._count:
             self._count, self._last_sig = 0, None
             self._rev += 1
             self._persist([])
@@ -130,12 +132,16 @@ class NameAnalysis:
 
     async def revoke(self) -> None:
         """User control: withdraw consent. Stops reading, discards ALL evidence and every suggestion not yet accepted."""
-        await self._close_reader()
+        # Invalidate synchronously before close yields to a concurrent accept or evaluation.
+        self._revoking = True
         self._wipe()
         try:
             self._persist([])
-        except Exception:  # noqa: BLE001
-            log.exception("could not clear name suggestions")
+        except Exception:
+            self._set("failed", "Could not clear suggestions. Retry withdrawing consent.")
+            raise
+        finally:
+            await self._close_reader()
         self._count = 0
         self._last_sig = None
         self._set("revoked", "Consent withdrawn. Nothing was kept.")
@@ -157,7 +163,8 @@ class NameAnalysis:
             except Exception:  # noqa: BLE001
                 log.exception("name evaluation at reader end failed")
         self._wipe()
-        self._set(state, message)
+        if self.state != "revoked":
+            self._set(state, message)
 
     async def _close_reader(self) -> None:
         try:
@@ -173,7 +180,7 @@ class NameAnalysis:
 
     # ------------------------------------------------------------------ input (called by the reader)
     def _observe(self, obs: Observation) -> None:
-        if self.state != "active" or self._paused or self._suspend_reason is not None:
+        if self._wiped or self.state != "active" or self._paused or self._suspend_reason is not None:
             self.dropped += 1
             return
         if not isinstance(obs, Observation) or not isinstance(obs.name, str) or len(obs.name) > MAX_NAME_CHARS:
@@ -207,6 +214,17 @@ class NameAnalysis:
             self._set("active")
 
     # ------------------------------------------------------------------ evaluation
+    def speaker_context_changed(self) -> None:
+        """Discard in-flight results computed before a rename or undo."""
+        self._context_generation += 1
+        self._last_sig = None
+
+    async def ready_for_action(self) -> bool:
+        """Process queued evidence. Fail closed if more arrived during evaluation or consent was withdrawn."""
+        if self.live and (self._inbox or self._lock.locked()):
+            await self._evaluate()
+        return not (self._revoking or self._inbox or self._lock.locked())
+
     async def maybe_evaluate(self) -> None:
         if not self.live or self._now() - self._last_eval < self.eval_every_ms:
             return
@@ -221,20 +239,25 @@ class NameAnalysis:
             self._last_eval = self._now()
             batch = list(self._inbox)
             self._inbox.clear()
+            generation = self._context_generation
             result = await asyncio.to_thread(self._run_engine, batch, self._last_eval)
-        if result is None or self._wiped:       # consent was withdrawn while the engine was running: persist nothing
+        if result is None or self._wiped or generation != self._context_generation:
             return
         self._withdrawn += len(result.withdrawn)
         held = len({h.name for h in result.held if h.reason == "duplicate_unverified"})
         held_changed, self._held = held != self._held, held
         rows = _rows(result, self._rev + 1)
-        sig = tuple((r["speaker_key"], r["name_key"], r["status"]) for r in rows)
-        if sig != self._last_sig or held_changed:
-            if sig != self._last_sig:
-                self._rev += 1
+        sig = tuple(sorted((r["speaker_key"], r["name_key"], r["name"], r["status"],
+                            tuple(r["evidence"].get("names", ()))) for r in rows))
+        changed = sig != self._last_sig
+        if changed:
+            # Publish one generation per changed set, including empty withdrawals.
+            # A held-count update alone must not mint a revision that can be reused.
+            self._persist(rows)
+            self._rev += 1
             self._last_sig = sig
             self._count = len(rows)
-            self._persist(rows)
+        if changed or held_changed:
             self._emit("speaker.suggestions", {"count": len(rows)})
             self._emit("names.status", self.status())
 

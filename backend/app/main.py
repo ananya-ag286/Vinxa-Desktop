@@ -14,6 +14,7 @@ import hmac
 import json
 import logging
 import logging.handlers
+import re
 import socket
 import sys
 import threading
@@ -539,6 +540,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
             s = repo.get_session(session_id)
             if s is not None:
                 hub.emit("session.updated", session_id, {"session": s.model_dump()})
+        if before is not None and orch.active and orch.active.id == session_id and orch.active.names:
+            orch.active.names.speaker_context_changed()
         if before is not None:  # live captions, notes and exports resolve names by speaker key: tell the UI what changed
             for key, (shown, confirmed) in _shown_names(session_id).items():
                 if before.get(key, (None, None))[0] != shown:
@@ -580,25 +583,33 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
         _session_or_404(session_id)
         return _suggestion_payload(session_id)
 
-    def _fresh_mw(session_id: str, segment_id: str, expected: str | None) -> dict:
+    async def _fresh_mw(session_id: str, segment_id: str, body: SuggestionDismissRequest | SuggestionAcceptRequest) -> dict:
         """The meeting-window suggestion the user acted on, only if it is still exactly the one they were shown."""
-        if not expected:
-            raise ApiError(422, "INVALID_REQUEST", "Say which name was shown (expected_name_key).")
+        expected = body.expected_name_key
+        if (not re.fullmatch(r"mw:remote-[1-9][0-9]{0,2}", segment_id) or body.expected_revision is None
+                or not expected or not re.fullmatch(r"~conflict|[\w\u0900-\u097f]+(?: [\w\u0900-\u097f]+)*", expected)):
+            raise ApiError(422, "INVALID_REQUEST", "Supply the meeting suggestion ID, shown name key and revision.")
+        active = orch.active
+        if active and active.id == session_id and active.names and not await active.names.ready_for_action():
+            raise ApiError(409, "SUGGESTION_STALE", "Meeting evidence changed. Review the list again.")
+        # From this point both handlers validate and write without yielding to another session mutation.
+        if _is_live(session_id) and orch.state == "stopping":
+            raise ApiError(409, "SUGGESTION_STALE", "Speaker labels are being finalized. Review the list after stopping.")
         mw = next((x for x in _mw_suggestions(session_id) if x["segment_id"] == segment_id), None)
         if mw is None:
             raise ApiError(409, "SUGGESTION_STALE", "That suggestion was withdrawn because newer evidence disagreed. Review the list again.")
-        if mw["name_key"] != expected:
+        if mw["name_key"] != expected or mw["evidence"].get("revision") != body.expected_revision:
             raise ApiError(409, "SUGGESTION_STALE", "That suggestion changed while you were looking at it. Review the new one.")
         return mw
 
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/accept")
     async def accept_suggestion(session_id: str, segment_id: str, body: SuggestionAcceptRequest):
         _session_or_404(session_id)
-        before = _shown_names(session_id)
-        if segment_id.startswith("mw:"):
-            mw = _fresh_mw(session_id, segment_id, body.expected_name_key)
+        if segment_id.startswith("mw:") or body.expected_name_key is not None or body.expected_revision is not None:
+            mw = await _fresh_mw(session_id, segment_id, body)
             if mw["status"] != "suggested":
                 raise ApiError(409, "SUGGESTION_CONFLICT", "The meeting showed different names for this speaker. Rename it yourself.")
+            before = _shown_names(session_id)
             summary = repo.rename_speaker(session_id, mw["speaker_key"], (body.name or mw["name"]).strip())
         else:
             item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)
@@ -606,6 +617,7 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
                 raise ApiError(404, "SUGGESTION_NOT_FOUND", "That suggestion is no longer available.")
             if item.status != "suggested":
                 raise ApiError(409, "SUGGESTION_CONFLICT", "Different names were heard for this speaker. Rename it yourself.")
+            before = _shown_names(session_id)
             summary = repo.rename_speaker(session_id, item.speaker_key, (body.name or item.name).strip())
         result = _after_speaker_edit(session_id, summary, before)
         _announce_suggestions(session_id)
@@ -614,8 +626,8 @@ def create_app(*, repo: Repository, devices: DeviceProvider, stt: SttProvider | 
     @app.post(f"{api}/sessions/{{session_id}}/speakers/suggestions/{{segment_id}}/dismiss")
     async def dismiss_suggestion(session_id: str, segment_id: str, body: SuggestionDismissRequest = Body(default_factory=SuggestionDismissRequest)):
         _session_or_404(session_id)
-        if segment_id.startswith("mw:"):
-            mw = _fresh_mw(session_id, segment_id, body.expected_name_key)
+        if segment_id.startswith("mw:") or body.expected_name_key is not None or body.expected_revision is not None:
+            mw = await _fresh_mw(session_id, segment_id, body)
             repo.dismiss_suggestion(session_id, segment_id, mw["name_key"])
         else:
             item = next((x for x in _suggestions(session_id) if x.segment_id == segment_id), None)

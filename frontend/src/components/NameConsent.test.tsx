@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CachedDevices, NamesStatus, VinxaBridge } from "../../../electron/shared/contract";
@@ -155,7 +155,44 @@ describe("live speaker panel", () => {
     expect(screen.queryByText(/Click a speaker name in the transcript/)).toBeNull();
     expect(b.acceptSpeakerSuggestion).not.toHaveBeenCalled();                      // nothing is applied by itself
     await userEvent.click(screen.getByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
-    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", undefined, "rahul sharma");     // carries the name that was shown
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", undefined, "rahul sharma", 4);     // carries the name that was shown
+  });
+
+  it("never reuses a suggestion draft in another session with matching card IDs", async () => {
+    const panel = (id: string) => <SpeakersPanel sessionId={id} live reassign={null}
+      onCloseReassign={() => undefined} onChanged={() => undefined} />;
+    const view = render(panel("s1"));
+    await userEvent.click(await screen.findByRole("button", { name: /Edit the name suggested for Remote 1/ }));
+    view.rerender(panel("s2"));
+    expect(await screen.findByRole("button", { name: /Accept Rahul Sharma/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use name" })).toBeNull();
+    expect(b.acceptSpeakerSuggestion).not.toHaveBeenCalled();
+  });
+
+  it("ignores an older list response after a withdrawal", async () => {
+    let resolveOld!: () => void;
+    const pending = new Promise<void>((resolve) => { resolveOld = resolve; });
+    b.listSpeakerSuggestions = vi.fn().mockReturnValueOnce(pending.then(() => ok({ items: [suggestion] })))
+      .mockReturnValueOnce(ok({ items: [] }));
+    const panel = (tick: number) => <SpeakersPanel sessionId="s1" refreshKey={tick} live reassign={null}
+      onCloseReassign={() => undefined} onChanged={() => undefined} />;
+    const view = render(panel(0));
+    view.rerender(panel(1));
+    await act(async () => { resolveOld(); await pending; });
+    expect(b.listSpeakerSuggestions).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Rahul Sharma")).toBeNull();
+  });
+
+  it("closes a draft when the same candidate is published again with a new revision", async () => {
+    const panel = (refreshKey: number) => <SpeakersPanel sessionId="s1" live refreshKey={refreshKey}
+      reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />;
+    const view = render(panel(1));
+    await userEvent.click(await screen.findByRole("button", { name: /Edit the name suggested for Remote 1/ }));
+    expect(screen.getByRole("button", { name: "Use name" })).toBeInTheDocument();
+    b.listSpeakerSuggestions = vi.fn(() => ok({ items: [{ ...suggestion, evidence: { revision: 6 } }] }));
+    view.rerender(panel(2));
+    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledExactlyOnceWith("s1", "mw:remote-1", undefined, "rahul sharma", 6);
   });
 
   it("Edit sends the user's own spelling and Dismiss is available", async () => {
@@ -165,7 +202,7 @@ describe("live speaker panel", () => {
     await userEvent.clear(field);
     await userEvent.type(field, "Rahul S.");
     await userEvent.click(screen.getByRole("button", { name: "Use name" }));
-    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "Rahul S.", "rahul sharma");
+    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "Rahul S.", "rahul sharma", 4);
   });
 
   it("a suggestion that went stale is refused by the backend: nothing is applied and the list is refreshed", async () => {
@@ -188,25 +225,25 @@ describe("live speaker panel", () => {
   it("Dismiss is remembered by the backend, not applied, and names the card that was shown", async () => {
     render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
     await userEvent.click(await screen.findByRole("button", { name: /Dismiss the suggestion for Remote 1/ }));
-    expect(b.dismissSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "rahul sharma");
+    expect(b.dismissSpeakerSuggestion).toHaveBeenCalledWith("s1", "mw:remote-1", "rahul sharma", 4);
     expect(b.acceptSpeakerSuggestion).not.toHaveBeenCalled();
   });
 
-  it("a suggestion that went stale is refused by the backend: nothing is applied and the list is refreshed", async () => {
-    b.acceptSpeakerSuggestion = vi.fn(() => Promise.resolve({ ok: false as const, error: { code: "SUGGESTION_STALE", message: "That suggestion was withdrawn because newer evidence disagreed. Review the list again.", retryable: false, request_id: null } }));
+  it("a dismissal that went stale is refused by the backend: nothing is applied and the list is refreshed", async () => {
+    b.dismissSpeakerSuggestion = vi.fn(() => Promise.resolve({ ok: false as const, error: { code: "SUGGESTION_STALE", message: "That suggestion was withdrawn because newer evidence disagreed. Review the list again.", retryable: false, request_id: null } }));
     window.vinxa = b as unknown as VinxaBridge;
     render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
-    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Dismiss the suggestion for Remote 1/ }));
     expect(await screen.findByText(/withdrawn because newer evidence disagreed/)).toBeInTheDocument();
     await waitFor(() => expect(b.listSpeakerSuggestions!.mock.calls.length).toBeGreaterThanOrEqual(2));      // refreshed after the refusal
   });
 
-  it("introduction suggestions are unchanged: no expected key is sent", async () => {
+  it("introduction dismissals are unchanged: no expected key is sent", async () => {
     b.listSpeakerSuggestions = vi.fn(() => ok({ items: [{ ...suggestion, segment_id: "11111111-1111-1111-1111-111111111111", source: "introduction", name_key: undefined, phrase: "I am Rahul", evidence: undefined }] }));
     window.vinxa = b as unknown as VinxaBridge;
     render(<SpeakersPanel sessionId="s1" live reassign={null} onCloseReassign={() => undefined} onChanged={() => undefined} />);
-    await userEvent.click(await screen.findByRole("button", { name: /Accept Rahul Sharma for Remote 1/ }));
-    expect(b.acceptSpeakerSuggestion).toHaveBeenCalledWith("s1", "11111111-1111-1111-1111-111111111111");
+    await userEvent.click(await screen.findByRole("button", { name: /Dismiss the suggestion for Remote 1/ }));
+    expect(b.dismissSpeakerSuggestion).toHaveBeenCalledWith("s1", "11111111-1111-1111-1111-111111111111");
   });
 
   it("reloads when the live refresh key changes (a rename or new suggestion elsewhere)", async () => {

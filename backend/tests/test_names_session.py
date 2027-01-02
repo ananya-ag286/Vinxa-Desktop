@@ -239,3 +239,55 @@ def test_two_sessions_never_share_evidence():
         return a, b
     a, b = run(go())
     assert len(a._inbox) == 1 and len(b._inbox) == 0 and a.engine is not b.engine
+
+
+async def test_recreated_card_and_changed_conflict_get_new_revisions(monkeypatch):
+    from app.names.engine import Conflict, EvalResult, Held, Suggestion
+
+    a, _, _, _, _, persisted = make()
+    card = Suggestion("remote-1", "Priya", "priya", "A", "high", 3, 10, 2, 1, 1, ("text",))
+    held = Held("remote-2", "Other", "duplicate_unverified")
+    results = iter([EvalResult([card]), EvalResult([card], held=[held]), EvalResult(), EvalResult([card]),
+                    EvalResult(conflicts=[Conflict("remote-1", ["Priya", "Asha"])]),
+                    EvalResult(conflicts=[Conflict("remote-1", ["Priya", "Ravi"])])])
+    monkeypatch.setattr(a.engine, "evaluate", lambda *args: next(results))
+    for _ in range(6):
+        await a._evaluate()
+    assert [rows[0]["evidence"]["revision"] if rows else None for rows in persisted] == [1, None, 3, 4, 5]
+
+
+async def test_context_change_during_worker_evaluation_cannot_republish_a_card(monkeypatch):
+    import threading
+    from app.names.engine import Conflict, EvalResult
+
+    a, _, _, _, _, persisted = make()
+    started, release = threading.Event(), threading.Event()
+
+    def evaluate(*args):
+        started.set()
+        assert release.wait(5)
+        return EvalResult(conflicts=[Conflict("remote-1", ["Priya", "Ravi"])])
+
+    monkeypatch.setattr(a.engine, "evaluate", evaluate)
+    task = asyncio.create_task(a._evaluate())
+    assert await asyncio.to_thread(started.wait, 3)
+    a.speaker_context_changed()
+    release.set()
+    await task
+    assert persisted == []
+
+
+async def test_pending_withdrawal_is_published_before_an_action(monkeypatch):
+    from app.names.engine import Conflict, EvalResult
+
+    a, _, _, _, _, persisted = make()
+    results = iter([EvalResult(conflicts=[Conflict("remote-1", ["Priya", "Ravi"])]), EvalResult()])
+    monkeypatch.setattr(a.engine, "evaluate", lambda *args: next(results))
+    await a.start()
+    await a._evaluate()
+    assert persisted[-1]
+    a._sink.observe(Observation("Priya", duplicates=2))
+    assert await a.ready_for_action()
+    assert persisted[-1] == []
+    await a.revoke()
+    assert not await a.ready_for_action()

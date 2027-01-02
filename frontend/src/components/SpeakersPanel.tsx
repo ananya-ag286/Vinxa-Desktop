@@ -1,10 +1,11 @@
 import { Check, GitMerge, Pencil, Undo2, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { NameSuggestion, Segment, SessionSpeaker, SpeakerList } from "../../../electron/shared/contract";
 import { bridge, call, errorMessage } from "../lib/bridge";
 import { speakerColor } from "../lib/speakers";
 import { Badge, Banner, Button, Card, Dialog, IconButton, SectionTitle, Spinner, TextInput } from "./ui";
 
+const cardId = (s: NameSuggestion) => JSON.stringify([s.segment_id, s.name_key, s.evidence?.revision]);
 const shown = (s: SessionSpeaker) => s.display_name ?? s.label;
 const mmss = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
@@ -14,7 +15,7 @@ function Swatch({ speakerKey }: { speakerKey: string }) {
 }
 
 /** Saved-session speaker management (experimental feature). Edits are saved immediately and can be undone. */
-export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign, live = false, refreshKey = 0 }: {
+type PanelProps = {
   sessionId: string;
   onChanged: () => void;
   /** A transcript line the user wants to give to a different speaker. */
@@ -24,7 +25,14 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
   live?: boolean;
   /** Changes when names or suggestions changed elsewhere (live events), to reload. */
   refreshKey?: number;
-}) {
+};
+
+export function SpeakersPanel(props: PanelProps) {
+  // A different session can have the same speaker keys and evidence revisions.
+  return <SessionSpeakers key={props.sessionId} {...props} />;
+}
+
+function SessionSpeakers({ sessionId, onChanged, reassign, onCloseReassign, live = false, refreshKey = 0 }: PanelProps) {
   const [list, setList] = useState<SpeakerList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -45,11 +53,14 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
       setError(errorMessage(e));
     }
   }, [sessionId]);
+  const suggestionRequest = useRef(0);
   const loadSuggestions = useCallback(async () => {
+    const request = ++suggestionRequest.current;
     try {
-      setSuggestions((await call(bridge().listSpeakerSuggestions(sessionId))).items);
+      const { items } = await call(bridge().listSpeakerSuggestions(sessionId));
+      if (request === suggestionRequest.current) setSuggestions(items);
     } catch {
-      setSuggestions([]); // suggestions are optional; the speaker list still works
+      if (request === suggestionRequest.current) setSuggestions([]); // suggestions are optional; the speaker list still works
     }
   }, [sessionId]);
   useEffect(() => { void load(); void loadSuggestions(); }, [load, loadSuggestions, refreshKey]);
@@ -72,21 +83,24 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
   };
 
   // Meeting-window suggestions carry the key of the name that was shown; the backend refuses them if they changed or were withdrawn.
-  const accept = (s: NameSuggestion, name?: string) => call(s.name_key ? bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, name, s.name_key)
+  const accept = (s: NameSuggestion, name?: string) => call(s.name_key ? bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, name, s.name_key, s.evidence?.revision)
     : name ? bridge().acceptSpeakerSuggestion(sessionId, s.segment_id, name) : bridge().acceptSpeakerSuggestion(sessionId, s.segment_id));
-  const dismiss = (s: NameSuggestion) => call(s.name_key ? bridge().dismissSpeakerSuggestion(sessionId, s.segment_id, s.name_key)
+  const dismiss = (s: NameSuggestion) => call(s.name_key ? bridge().dismissSpeakerSuggestion(sessionId, s.segment_id, s.name_key, s.evidence?.revision)
     : bridge().dismissSpeakerSuggestion(sessionId, s.segment_id));
   const respond = async (what: string, fn: () => Promise<{ items: NameSuggestion[] } | (SpeakerList & { suggestions: NameSuggestion[] })>) => {
     setBusy(what);
     setError(null);
     try {
+      const request = ++suggestionRequest.current;
       const r = await fn();
+      const newerRequest = request !== suggestionRequest.current;
+      if (newerRequest) void loadSuggestions();
       if ("suggestions" in r) {
         setList({ items: r.items, undo: r.undo, summary: r.summary });
-        setSuggestions(r.suggestions);
+        if (!newerRequest) setSuggestions(r.suggestions);
         onChanged(); // names appear in the transcript and notes at once
       } else {
-        setSuggestions(r.items as NameSuggestion[]);
+        if (!newerRequest) setSuggestions(r.items);
       }
       setEditing(null);
     } catch (e) {
@@ -150,12 +164,12 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
         <div className="mt-3 space-y-2 rounded-md border border-line bg-canvas p-3" aria-label="Name suggestions">
           <p className="text-[12.5px] font-medium text-ink">{suggestions.some((x) => x.source === "meeting_window") ? "Possible names" : "Possible names, from introductions in the transcript"}</p>
           {suggestions.map((s) => (
-            <div key={s.segment_id} className="space-y-1.5 border-t border-line pt-2 first:border-t-0 first:pt-0">
+            <div key={cardId(s)} className="space-y-1.5 border-t border-line pt-2 first:border-t-0 first:pt-0">
               {s.status === "conflict" ? (
                 <p className="text-[12.5px] text-ink-2">
                   Different names were heard for <strong className="font-semibold">{s.speaker}</strong> ({s.names.join(", ")}). No name is suggested; rename the speaker yourself if you know who it is.
                 </p>
-              ) : editing === s.segment_id ? (
+              ) : editing === cardId(s) ? (
                 <form className="flex items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); void respond("accept", () => accept(s, suggestedName.trim() || undefined)); }}>
                   <TextInput autoFocus aria-label={`Name for ${s.speaker}`} value={suggestedName} maxLength={60} className="h-8"
                     onChange={(e) => setSuggestedName(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setEditing(null)} />
@@ -166,14 +180,14 @@ export function SpeakersPanel({ sessionId, onChanged, reassign, onCloseReassign,
                 <p className="text-[13px] text-ink"><strong className="font-semibold">{s.speaker}</strong> may be <strong className="font-semibold">{s.name}</strong></p>
               )}
               {s.source === "meeting_window" && <p className="text-[12px] text-muted">Seen repeatedly in the meeting window you chose{s.evidence?.units ? ` (${s.evidence.units} matching moments)` : ""}. Check it is the right person before you accept.</p>}<blockquote hidden={s.source === "meeting_window"} className="border-l-2 border-line pl-2 text-[12px] text-muted">“{s.phrase.length > 140 ? `${s.phrase.slice(0, 140)}…` : s.phrase}” <span className="tnum">({mmss(s.start_ms)})</span></blockquote>
-              {editing !== s.segment_id && (
+              {editing !== cardId(s) && (
                 <div className="flex flex-wrap gap-1.5">
                   {s.status === "suggested" && (
                     <>
                       <Button size="sm" variant="primary" icon={<Check size={12} />} disabled={!!busy} aria-label={`Accept ${s.name} for ${s.speaker}`}
                         onClick={() => void respond("accept", () => accept(s))}>Accept</Button>
                       <Button size="sm" icon={<Pencil size={12} />} disabled={!!busy} aria-label={`Edit the name suggested for ${s.speaker}`}
-                        onClick={() => { setEditing(s.segment_id); setSuggestedName(s.name); }}>Edit</Button>
+                        onClick={() => { setEditing(cardId(s)); setSuggestedName(s.name); }}>Edit</Button>
                     </>
                   )}
                   <Button size="sm" icon={<X size={12} />} disabled={!!busy} aria-label={`Dismiss the suggestion for ${s.speaker}`}
