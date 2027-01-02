@@ -94,10 +94,10 @@ def test_stale_future_garbage_and_paused_observations_are_dropped():
         sink.observe(Observation("Rahul Sharma", "caption", "words words words", 130_000))           # from the future
         sink.observe(Observation("x" * 300, "caption", "words words words", 100_000))                # oversized name
         sink.observe("not an observation")                                                          # type: ignore[arg-type]
-        a.pause()
+        await a.pause()
         sink.observe(Observation("Rahul Sharma", "caption", "words words words", 100_000))          # paused
         dropped_before_resume = a.dropped
-        a.resume()
+        await a.resume()
         sink.observe(Observation("Rahul Sharma", "caption", "words words words", 100_000))
         return a, dropped_before_resume
     a, dropped = run(go())
@@ -225,8 +225,12 @@ def test_inbox_is_bounded():
         await a.start()
         for i in range(INBOX_MAX + 500):
             a._sink.observe(Observation("Rahul Sharma", "caption", "some caption words go here", 0))
+        assert len(a._inbox) == INBOX_MAX and a.dropped == 500
+        assert a.state == "failed" and not await a.ready_for_action()
+        await asyncio.sleep(0)
         return a
-    assert len(run(go())._inbox) == INBOX_MAX
+    analysis = run(go())
+    assert not analysis._inbox and analysis._wiped and analysis.reader.closed == 1
 
 
 def test_two_sessions_never_share_evidence():
@@ -291,3 +295,29 @@ async def test_pending_withdrawal_is_published_before_an_action(monkeypatch):
     assert persisted[-1] == []
     await a.revoke()
     assert not await a.ready_for_action()
+
+
+async def test_revoke_does_not_wait_for_engine_or_allow_late_publication(monkeypatch):
+    import threading
+    from app.names.engine import EvalResult
+
+    a, _, rd, _, _, persisted = make()
+    entered, release = threading.Event(), threading.Event()
+
+    def busy(*args):
+        entered.set()
+        assert release.wait(5)
+        return EvalResult()
+
+    monkeypatch.setattr(a.engine, "evaluate", busy)
+    await a.start()
+    task = asyncio.create_task(a._evaluate())
+    assert await asyncio.to_thread(entered.wait, 2)
+    try:
+        async with asyncio.timeout(1):
+            await a.revoke()
+        assert a.state == "revoked" and rd.closed == 1
+    finally:
+        release.set()
+        await task
+    assert persisted == [[]] and not await a.ready_for_action()

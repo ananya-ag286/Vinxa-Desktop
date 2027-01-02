@@ -83,6 +83,23 @@ class MockReader:
         except asyncio.CancelledError:
             pass
 
+    def matches(self, window: WindowRef) -> bool:
+        return True
+
+    def interrupt(self) -> None:
+        if self._task:
+            self._task.cancel()
+            self._task = None
+
+    async def pause(self) -> None:
+        self.interrupt()
+        self.window.captions.clear()
+
+    async def resume(self) -> None:
+        self.window.captions.clear()
+        if self._sink:
+            self._task = asyncio.create_task(self._poll())
+
     async def close(self) -> None:
         self.closed += 1
         if self._task is not None:

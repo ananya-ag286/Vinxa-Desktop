@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 ObservationKind = Literal["caption", "speaking", "border"]
-ReaderEventKind = Literal["window_closed", "window_changed", "window_restored", "inaccessible", "failed"]
+ReaderEventKind = Literal["window_closed", "window_changed", "window_restored", "inaccessible", "overflow", "failed"]
 
 MAX_NAME_CHARS = 120
 MAX_TEXT_CHARS = 400
@@ -76,6 +76,15 @@ class ObservationSink(Protocol):
 class MeetingReader(Protocol):
     capabilities: ReaderCapabilities
 
+    def matches(self, window: WindowRef) -> bool:
+        """Pure comparison with a trusted picker binding. No probing before consent."""
+
+    def interrupt(self) -> None:
+        """Synchronously stop issuing reads and signal termination."""
+
+    async def pause(self) -> None: ...
+    async def resume(self) -> None: ...
+
     async def open(self, window: WindowRef, sink: ObservationSink) -> None:
         """Start reading `window` only. Raises ReaderError (for example WINDOW_NOT_FOUND, CONTENT_PROTECTED)."""
 
@@ -86,20 +95,41 @@ class MeetingReader(Protocol):
 class ReaderRegistry:
     """The readers available in this build. Production starts empty: the feature is reported unavailable, never faked."""
 
-    def __init__(self, readers: list[MeetingReader] | None = None) -> None:
-        self._readers = {r.capabilities.reader_id: r for r in (readers or [])}
+    def __init__(self, readers: list[MeetingReader] | None = None, *,
+                 approvals: tuple[ReaderCapabilities, ...] = ()) -> None:
+        # A reader cannot authorize itself. Only the trusted composition root supplies M0 approvals.
+        self._readers: dict[str, MeetingReader] = {}
+        self._approved = {c.reader_id: c for c in approvals}
+        if len(self._approved) != len(approvals):
+            raise ValueError("Duplicate reader approval")
+        for reader in readers or ():
+            caps = reader.capabilities
+            if (self._approved.get(caps.reader_id) != caps or caps.verified is not True or caps.kind != "caption_uia" or not caps.reader_id or not caps.platforms
+                    or not (caps.provides_text or caps.provides_speaking_state)):
+                continue
+            if caps.reader_id in self._readers:
+                raise ValueError("Duplicate meeting reader ID")
+            self._readers[caps.reader_id] = reader
 
     def capabilities(self) -> list[ReaderCapabilities]:
-        return [r.capabilities for r in self._readers.values()]
+        return [self._approved[k] for k in sorted(self._readers) if self._readers[k].capabilities == self._approved[k]]
 
     def available(self) -> bool:
-        return bool(self._readers)
+        return bool(self.capabilities())
 
     def get(self, reader_id: str | None = None) -> MeetingReader | None:
-        if reader_id is None:
-            return next(iter(self._readers.values()), None)
-        return self._readers.get(reader_id)
+        eligible = [c.reader_id for c in self.capabilities() if reader_id is None or c.reader_id == reader_id]
+        return self._readers[eligible[0]] if len(eligible) == 1 else None
+
+    def select(self, window: WindowRef) -> MeetingReader | None:
+        if not valid_window(window):
+            return None
+        try:
+            matches = [self._readers[c.reader_id] for c in self.capabilities() if self._readers[c.reader_id].matches(window)]
+        except Exception:
+            return None
+        return matches[0] if len(matches) == 1 else None
 
 
 def valid_window(w: WindowRef) -> bool:
-    return bool(WINDOW_ID_RE.match(w.id)) and len(w.title) <= 200
+    return bool(WINDOW_ID_RE.fullmatch(w.id)) and len(w.title) <= 200

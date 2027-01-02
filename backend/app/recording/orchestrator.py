@@ -279,6 +279,8 @@ class Orchestrator:
             window = WindowRef(req.name_window.id, req.name_window.title) if req.name_window is not None else None
             if receipt.name_analysis and window is None:
                 raise ApiError(409, "NAME_WINDOW_REQUIRED", "Choose the meeting window to read names from, or turn name detection off.")
+            if receipt.name_analysis and window and self.name_readers.select(window) is None:
+                raise ApiError(409, "NAME_READER_UNAVAILABLE", "Choose a window with one verified reader.")
             names_on = bool(receipt.name_analysis and window is not None and separation and self.name_readers.available())
             session_id = self.repo.create_session(
                 title=title[:120], mode=req.mode, language=req.language, consent_version=receipt.notice_version,
@@ -331,7 +333,7 @@ class Orchestrator:
             if self.state != "recording":
                 raise invalid_state()
             if a.names is not None:
-                a.names.pause()                       # nothing is read from the meeting window while recording is paused
+                await a.names.pause()                       # nothing is read from the meeting window while recording is paused
             self._set_state("pausing")
             await self._close_epoch(graceful=True)
             if a.speakers is not None:
@@ -360,7 +362,7 @@ class Orchestrator:
                 a.paused_since = None
             self.repo.update_session(a.id, status="recording")
             if a.names is not None:
-                a.names.resume()
+                await a.names.resume()
             self._set_state("recording")
 
     async def restart_audio(self, session_id: str, mic_device_id: str | None = None,
@@ -480,6 +482,8 @@ class Orchestrator:
             if self.active is None:
                 return
             self.state = "stopping"
+            if self.active.names:
+                await self.active.names.halt()
             await self._close_epoch(graceful=True, timeout_s=3.0)
             await self._finish_names(self.active, final=False)
             await self._finish_speakers(self.active, correct=False)
@@ -514,6 +518,8 @@ class Orchestrator:
         if self.active is None or self.state not in ("recording", "starting", "pausing"):
             return
         log.warning("recording failed: %s", code)
+        if self.active.names:
+            await self.active.names.halt()
         await self._close_epoch(graceful=False)
         await self._finish_names(self.active, final=False)
         await self._finish_speakers(self.active, correct=False)
@@ -806,7 +812,7 @@ class Orchestrator:
     async def _start_names(self, a: ActiveSession, window: WindowRef | None) -> None:
         """Start the reader on the one window the user chose. Any problem only ends name analysis: recording is unaffected."""
         sid = a.id
-        reader = self.name_readers.get()
+        reader = self.name_readers.select(window) if window else None
         if window is None or reader is None:
             self.hub.emit("names.status", sid, {"state": "failed", "reader": None, "window_title": "", "suggestions": 0, "dropped": 0,
                                                 "reading": False, "message": "Name detection could not start. Recording continues."})
@@ -823,7 +829,7 @@ class Orchestrator:
             try:
                 await a.names.maybe_evaluate()
             except Exception:  # noqa: BLE001 - name analysis must never disturb recording
-                log.exception("name evaluation failed")
+                log.warning("name evaluation failed")
 
     async def _finish_names(self, a: ActiveSession | None, final: bool) -> None:
         """Stop and forget: reader closed, buffers cleared. `final` = one last evaluation with the corrected labels first."""
@@ -833,7 +839,7 @@ class Orchestrator:
         try:
             await (n.finalize(labels_changed=a.labels_changed) if final else n.discard())
         except Exception:  # noqa: BLE001
-            log.exception("could not finish name analysis")
+            log.warning("could not finish name analysis")
         a.names = None
 
     def _name_turns(self, session_id: str) -> list[Turn]:

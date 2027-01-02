@@ -24,11 +24,24 @@ SENT = ["finalize the quarterly budget before friday", "deploy the backend relea
         "review the vendor contract pricing estimate", "document the security audit compliance findings"]
 
 
+class SyntheticRegistry(ReaderRegistry):
+    """Only the synthetic API harness can inject a mock. Production rejects it."""
+    def __init__(self, reader):
+        super().__init__()
+        self.mock = reader
+
+    def capabilities(self):
+        return [self.mock.capabilities]
+
+    def select(self, window):
+        return self.mock
+
+
 def setup(harness, *, with_reader=True, notes=None):
     svc = SpeakerService(engine_factory=lambda: FakeSpeakerEngine(), dependency_check=lambda: True)
     win = MockMeetingWindow(title=TITLE)
     reader = MockReader(win)
-    client, devices, stt, notes, repo = harness(speakers=svc, name_readers=ReaderRegistry([reader]) if with_reader else None,
+    client, devices, stt, notes, repo = harness(speakers=svc, name_readers=SyntheticRegistry(reader) if with_reader else None,
                                                 stt=ScriptedSttProvider(script={"mic": [], "system": []}), notes=notes or FakeNotesProvider())
     enable(client)
     clk = clocked(client)
@@ -107,7 +120,7 @@ def test_name_analysis_is_unavailable_until_a_reader_exists(harness):
     assert consent(client).status_code == 409 and consent(client).json()["error"]["code"] == "NAME_READER_UNAVAILABLE"
 
 
-def test_a_verified_reader_is_reported_with_its_capabilities(harness):
+def test_injected_mock_is_reported_with_its_unverified_capabilities(harness):
     client, *_ = setup(harness)
     r = client.get(f"{U}/readiness").json()["name_analysis"]
     assert r["available"] is True and r["readers"][0]["reader_id"] == "mock" and r["readers"][0]["verified"] is False
@@ -253,9 +266,14 @@ def test_pause_stops_reading_and_resume_continues(harness):
     before = client.get(f"{U}/recording/names").json()["dropped"]
     win.say("Rahul Sharma", "spoken while paused must be dropped", client.app.state.orch._elapsed_ms())
     time.sleep(0.2)
+    assert reader._task is None and len(win.captions) == 1  # the reader did not drain paused content
+    assert client.get(f"{U}/recording/names").json()["dropped"] == before
+    # Independently simulate a callback already in flight when pause took effect.
+    reader._sink.observe(win.captions[0])
     assert client.get(f"{U}/recording/names").json()["dropped"] == before + 1
     assert client.post(f"{U}/recording/resume", json={"session_id": sid}).status_code == 200
     assert client.get(f"{U}/recording/names").json()["reading"] is True
+    assert not win.captions and reader._task is not None
     stop(client, sid)
 
 
@@ -502,3 +520,11 @@ def test_conflict_is_dismissible_but_cannot_be_accepted(harness):
     assert client.post(f"{base}/accept", json=body).json()["error"]["code"] == "SUGGESTION_CONFLICT"
     assert client.post(f"{base}/dismiss", json=body).status_code == 200
     assert client.post(f"{base}/dismiss", json=body).status_code == 409
+
+
+def test_production_registry_refuses_injected_mock_even_when_selected(harness):
+    reader = MockReader(MockMeetingWindow())
+    client, *_ = harness(name_readers=ReaderRegistry([reader]))
+    readiness = client.get(f"{U}/readiness").json()["name_analysis"]
+    assert not readiness["available"] and readiness["readers"] == []
+    assert reader.opened == 0
